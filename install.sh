@@ -34,6 +34,11 @@ install -m 0755 "$HERE/nahimic_ladspa.so" "$LIBDIR/nahimic_ladspa.so"
 install -m 0755 "$HERE/nahimic_capture.so" "$LIBDIR/nahimic_capture.so"
 install -m 0755 "$HERE/nahimic-tui" "$BINDIR/nahimic-tui"
 install -m 0755 "$HERE/ctl-dump" "$BINDIR/ctl-dump"
+if ls "$HERE"/data/hrir/*.bin >/dev/null 2>&1; then
+    mkdir -p "$PREFIX/share/nahimic-linux/hrir"
+    install -m 0644 "$HERE"/data/hrir/*.bin "$PREFIX/share/nahimic-linux/hrir/"
+    echo "==> installed HRTF sets to $PREFIX/share/nahimic-linux/hrir"
+fi
 
 echo "==> writing $CONFDIR/50-nahimic.conf"
 sed "s|@PLUGIN@|$LIBDIR/nahimic_ladspa.so|" "$HERE/data/50-nahimic.conf" > "$CONFDIR/50-nahimic.conf"

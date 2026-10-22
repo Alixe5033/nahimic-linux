@@ -4,3 +4,6 @@
 /nahimic-tui
 /offline-test
 /ctl-dump
+
+# derived from the A-Volute HRTF sets, regenerate with make hrir
+data/hrir/*.bin

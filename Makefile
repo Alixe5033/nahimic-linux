@@ -27,6 +27,14 @@ ctl-dump: tools/ctl-dump.c src/ctl.h
 nahimic-tui: tui/nahimic-tui.c src/ini.c src/ini.h src/ctl.h
 	$(CC) $(CFLAGS) -fvisibility=default -o $@ tui/nahimic-tui.c src/ini.c $(LDLIBS)
 
+HRTF_DIR ?= $(HOME)/Code/reverse/nahimic/appx/Assets/HRTF
+
+hrir:
+	mkdir -p data/hrir
+	for s in 1008 1013 1022 1032 1048; do \
+	  python3 tools/hrir_import.py "$(HRTF_DIR)/Binaural_medium_LISTEN$$s_48000.hex" data/hrir/listen$$s.bin; \
+	done
+
 profiles:
 	python3 tools/gen_profiles.py \
 	  --device "$(DEVICE)" \
@@ -43,4 +51,4 @@ install: all
 clean:
 	rm -f nahimic_ladspa.so nahimic_capture.so nahimic-tui offline-test ctl-dump dsp-test
 
-.PHONY: all clean profiles check install
+.PHONY: all clean profiles hrir check install
