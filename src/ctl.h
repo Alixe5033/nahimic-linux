@@ -38,6 +38,7 @@ enum {
     NH_SW_DRC,
     NH_SW_PROTECT,
     NH_SW_LIMITER,
+    NH_SW_COMP,        /* multiband compressor (stream stage) */
     NH_SW_COUNT
 };
 
@@ -57,6 +58,7 @@ typedef struct {
     float in_gain_db;
     float out_gain_db;
     float volume;                       /* 0..1, sink volume for bass enhancement */
+    int32_t comp_bands;                 /* 2..5, defaults to 2 like the profiles */
 
     /* ---- written by the plugin, read by the TUI ---- */
     volatile int32_t alive;
@@ -94,6 +96,7 @@ static inline void nh_ctl_defaults(nh_ctl_t *c)
     c->sw[NH_SW_LIMITER] = 1;
     c->eq_preset = NH_PRESET_CUSTOM;
     c->volume = 1.0f;
+    c->comp_bands = 2;
 }
 
 /* Lock-free-ish snapshot helpers. A torn read is possible in theory but the

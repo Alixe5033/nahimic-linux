@@ -96,6 +96,10 @@ typedef struct {
     nh_conv_t conv[2];
     nh_split_t split[2];
     nh_bq_t bass_dyn[2];
+    nh_mbcomp_t comp;
+    int comp_ready;
+    float a_comp_thr, a_comp_rate;
+    int a_comp_bands;
     float a_bass_dyn;
 
     /* current vs applied parameter set */
@@ -242,6 +246,8 @@ static void ctl_maybe_reopen(nh_inst_t *s)
 typedef struct {
     int mode, sw[NH_SW_COUNT], preset;
     float bass, treble, voice, in_gain, out_gain, volume;
+    int comp_bands;
+    float comp_thr, comp_rate, comp_ref, comp_attack, comp_release;
     int have;
 } nh_params_t;
 
@@ -256,9 +262,18 @@ static void read_params(nh_inst_t *s, nh_params_t *p)
         p->bass = mode_bass_db(p->mode, s->ctl, p->sw[NH_SW_BASS]);
         p->treble = mode_treble_db(p->mode, s->ctl, p->sw[NH_SW_TREBLE]);
         p->voice = mode_voice_db(p->mode, s->ctl, p->sw[NH_SW_VOICE]);
+        {
+            const nahimic_mode_t *m = &nahimic_modes[(p->mode >= 0 && p->mode < NAHIMIC_NUM_MODES) ? p->mode : 0];
+            p->comp_thr = m->comp_thr;
+            p->comp_rate = m->comp_ratio;
+            p->comp_ref = m->comp_thr + 12.f;      /* the profiles sit 24 dB apart */
+            p->comp_attack = m->comp_attack > 0.f ? m->comp_attack : 0.01f;
+            p->comp_release = m->comp_release > 0.f ? m->comp_release : 0.15f;
+        }
         p->in_gain = s->ctl->in_gain_db;
         p->out_gain = s->ctl->out_gain_db;
         p->volume = s->ctl->volume;
+        p->comp_bands = s->ctl->comp_bands;
         if (!p->sw[NH_SW_EQ]) p->preset = -2; /* forced flat */
         return;
     }
@@ -267,7 +282,7 @@ static void read_params(nh_inst_t *s, nh_params_t *p)
     p->mode = nh_ini_get_int(&s->ini, "mode", 0);
     for (int i = 0; i < NH_SW_COUNT; i++) {
         static const char *keys[NH_SW_COUNT] = { "bypass", "mute", "bass", "treble",
-                                                 "voice", "eq", "drc", "protect", "limiter" };
+                                                 "voice", "eq", "drc", "protect", "limiter", "comp" };
         /* bypass and mute default to off, every enhancement defaults to on */
         int def = (i == NH_SW_BYPASS || i == NH_SW_MUTE) ? 0 : 1;
         p->sw[i] = nh_ini_get_int(&s->ini, keys[i], def);
@@ -276,6 +291,15 @@ static void read_params(nh_inst_t *s, nh_params_t *p)
     p->bass = mode_bass_db(p->mode, NULL, p->sw[NH_SW_BASS]);
     p->treble = mode_treble_db(p->mode, NULL, p->sw[NH_SW_TREBLE]);
     p->voice = mode_voice_db(p->mode, NULL, p->sw[NH_SW_VOICE]);
+    {
+        const nahimic_mode_t *m = &nahimic_modes[(p->mode >= 0 && p->mode < NAHIMIC_NUM_MODES) ? p->mode : 0];
+        p->comp_thr = m->comp_thr;
+        p->comp_rate = m->comp_ratio;
+        p->comp_ref = m->comp_thr + 12.f;
+        p->comp_attack = m->comp_attack > 0.f ? m->comp_attack : 0.01f;
+        p->comp_release = m->comp_release > 0.f ? m->comp_release : 0.15f;
+    }
+    p->comp_bands = nh_ini_get_int(&s->ini, "comp_bands", 2);
     p->in_gain = nh_ini_get_float(&s->ini, "in_gain_db", s->prof->dev->master_in_gain);
     p->out_gain = nh_ini_get_float(&s->ini, "out_gain_db", s->prof->dev->master_out_gain);
     p->volume = nh_ini_get_float(&s->ini, "volume", 1.f);
@@ -316,6 +340,28 @@ static void apply_params(nh_inst_t *s, const nh_params_t *p)
         }
     }
 
+    if (p->comp_bands != s->a_comp_bands || p->comp_thr != s->a_comp_thr ||
+        p->comp_rate != s->a_comp_rate) {
+        int bands = p->comp_bands;
+        if (bands < 2) bands = 2;
+        if (bands > NH_MB_BANDS) bands = NH_MB_BANDS;
+        float xo[NH_MB_BANDS - 1] = { p->comp_thr < -100.f ? 200.f : 200.f, 800.f, 3200.f, 8000.f };
+        nh_mbcomp_band_t cfg[NH_MB_BANDS];
+        for (int b = 0; b < bands; b++) {
+            cfg[b] = (nh_mbcomp_band_t){
+                .thr_db = p->comp_thr, .ref_db = p->comp_ref, .rate = p->comp_rate,
+                .pre_gain_db = 0.f,
+                .atk_s = b == 0 ? p->comp_attack : p->comp_attack * 0.5f,
+                .rel_s = b == 0 ? p->comp_release : p->comp_release * 0.33f,
+            };
+        }
+        nh_mbcomp_init(&s->comp, s->fs, bands, xo, cfg, 0.f);
+        s->comp_ready = 1;
+        s->a_comp_bands = p->comp_bands;
+        s->a_comp_thr = p->comp_thr;
+        s->a_comp_rate = p->comp_rate;
+    }
+
     nh_ramp_set(&s->in_ramp, nh_db_to_lin(p->in_gain), 0.002f);
     nh_ramp_set(&s->out_ramp, nh_db_to_lin(p->out_gain), 0.002f);
 
@@ -339,6 +385,16 @@ static void process_hop(nh_inst_t *s)
     const int drc_on = p.sw[NH_SW_DRC] && s->prof->dev->drc_state;
     const int prot_on = p.sw[NH_SW_PROTECT] && s->prof->dev->atten_state;
     const int lim_on = p.sw[NH_SW_LIMITER] && s->prof->dev->limiter_state;
+    const int comp_on = p.sw[NH_SW_COMP] && nahimic_modes[mode].comp_state > 0.5f;
+    if (getenv("NAHIMIC_DEBUG_COMP")) {
+        static int once;
+        if (!once) {
+            once = 1;
+            fprintf(stderr, "comp debug: sw=%d mode=%d state=%.0f bands=%d thr=%.1f rate=%.2f ready=%d on=%d\n",
+                    p.sw[NH_SW_COMP], mode, nahimic_modes[mode].comp_state, p.comp_bands,
+                    p.comp_thr, p.comp_rate, s->comp_ready, comp_on);
+        }
+    }
     const float mute = p.sw[NH_SW_MUTE] ? 0.f : 1.f;
     s->bypass_flag = p.sw[NH_SW_BYPASS];
 
@@ -372,6 +428,17 @@ static void process_hop(nh_inst_t *s)
             x = nh_bq_run(&s->bass[ch], x);
             x = nh_bq_run(&s->treble[ch], x);
             x = nh_bq_run(&s->voice[ch], x);
+            s->pre[ch][j] = x;
+        }
+        if (comp_on && s->comp_ready) {
+            /* the compressor is stereo linked and needs both channels */
+            float cl = s->pre[0][j], cr = s->pre[1][j];
+            nh_mbcomp_run(&s->comp, &cl, &cr);
+            s->pre[0][j] = cl;
+            s->pre[1][j] = cr;
+        }
+        for (int ch = 0; ch < 2; ch++) {
+            float x = s->pre[ch][j];
             for (int b = 0; b < NAHIMIC_NUM_EQ_BANDS; b++)
                 x = nh_bq_run(&s->eq[b][ch], x);
             s->pre[ch][j] = x;
@@ -533,6 +600,8 @@ static void *nh_instantiate(const LADSPA_Descriptor *d, unsigned long fs)
 
     /* force a full parameter application on the first hop */
     s->a_bass = s->a_treble = s->a_voice = 1e9f;
+    s->a_comp_thr = s->a_comp_rate = 1e9f;
+    s->a_comp_bands = -1;
     for (int i = 0; i < NH_MAX_BANDS; i++) s->a_eq[i] = 1e9f;
     s->a_mode = -1;
 
@@ -576,6 +645,7 @@ static void nh_activate(LADSPA_Handle h)
         nh_split_reset(&s->split[ch]);
         nh_bq_reset(&s->bass_dyn[ch]);
     }
+    if (s->comp_ready) nh_mbcomp_reset(&s->comp);
 }
 
 static void nh_run(LADSPA_Handle h, unsigned long n)

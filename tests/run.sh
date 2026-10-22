@@ -28,6 +28,9 @@ in_gain_db = 0
 out_gain_db = 0
 EOF
 
+# every test uses its own control block so a running instance cannot leak state
+CTL="$(mktemp -u)"
+export NAHIMIC_CTL_PATH="$CTL"
 fail=0
 echo "== build =="
 make -s all || exit 1
@@ -38,13 +41,13 @@ if ! ./dsp-test; then fail=1; fi
 
 echo
 echo "== test 1: device FIR response (chain reduced to the 2048 tap convolver) =="
-rm -f /dev/shm/nahimic-linux-ctl
+rm -f "$CTL"
 XDG_CONFIG_HOME="$CFG" ./offline-test --so ./nahimic_ladspa.so --probe > "$CFG/probe.tsv" 2>&1
 python3 tools/check_fir.py "$CFG/probe.tsv" || fail=1
 
 echo
 echo "== test 2: stability under a signal 1.6 dB above full scale =="
-rm -f /dev/shm/nahimic-linux-ctl
+rm -f "$CTL"
 if ! XDG_CONFIG_HOME="$CFG" ./offline-test --so ./nahimic_ladspa.so --noise 10; then
     echo "FAIL: output exceeded full scale or became non-finite"
     fail=1
@@ -69,6 +72,47 @@ EOF
 NAHIMIC_MIC_CTL_PATH="$MICCFG/mic.shm" XDG_CONFIG_HOME="$MICCFG" \
     ./offline-test --so ./nahimic_capture.so --mic || fail=1
 rm -rf "$MICCFG"
+
+echo
+echo "== test 2c: multiband compressor (Movie mode, profile enables it) =="
+python3 - "$HERE" <<'PY' || fail=1
+import math, os, struct, subprocess, sys, tempfile, wave
+here = sys.argv[1]
+src = os.path.join(tempfile.mkdtemp(), "loud.wav")
+w = wave.open(src, "wb"); w.setnchannels(2); w.setsampwidth(4); w.setframerate(48000)
+frames = bytearray()
+for i in range(48000 * 3):
+    v = 0.25 * math.sin(2 * math.pi * 100 * i / 48000) + 0.20 * math.sin(2 * math.pi * 1000 * i / 48000)
+    frames += struct.pack("<ff", v, v)
+w.writeframes(bytes(frames)); w.close()
+
+def rms(p):
+    d = open(p, "rb").read(); i = d.find(b"data"); n = (len(d) - i - 8) // 4
+    x = struct.unpack("<%df" % n, d[i + 8:i + 8 + 4 * n]); x = x[:len(x) // 2 * 2]
+    return math.sqrt(sum(v * v for v in x) / len(x)) if x else 0.0
+
+base = {"mode": "1", "bass": "0", "treble": "0", "voice": "0", "eq": "0", "drc": "0",
+        "protect": "0", "limiter": "0", "comp": "0", "mute": "0", "bypass": "0",
+        "eq_preset": "-1", "comp_bands": "2"}
+
+def run(**kw):
+    cfg = dict(base); cfg.update(kw)
+    d = tempfile.mkdtemp(); os.makedirs(d + "/nahimic-linux")
+    open(d + "/nahimic-linux/config.ini", "w").write("\n".join("%s = %s" % kv for kv in cfg.items()))
+    env = dict(os.environ); env["XDG_CONFIG_HOME"] = d; env["NAHIMIC_CTL_PATH"] = d + "/ctl.shm"
+    subprocess.run([os.path.join(here, "offline-test"), "--so", os.path.join(here, "nahimic_ladspa.so"),
+                    "--in", src, "--out", d + "/o.wav"], env=env, check=True, stdout=subprocess.DEVNULL)
+    return 20 * math.log10(rms(d + "/o.wav") + 1e-12)
+
+ref = 20 * math.log10(rms(src) + 1e-12)
+off = run(comp="0") - ref
+on = run(comp="1") - ref
+print("   compressor off %+.2f dB, on %+.2f dB, difference %.1f dB" % (off, on, off - on))
+if off - on > 6.0:
+    print("PASS: the multiband compressor takes %.1f dB off a loud signal" % (off - on))
+else:
+    print("FAIL: the compressor barely acted (%.1f dB)" % (off - on)); sys.exit(1)
+PY
 
 echo
 echo "== test 3: PipeWire configuration sanity =="

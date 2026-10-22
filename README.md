@@ -23,6 +23,7 @@ filter-chain 上，用原厂 .nsx 调音数据重建笔记本扬声器的处理�
 | EQ 预设 | 17 个预设，直接取自 Nahimic3 应用包内的 JSON | 数值一致 |
 | 模式 | Music/Movie/Gaming/Communication，参数取自 AudioProfiles 下的 .nsx | 数值一致 |
 | DRC | 阈值、斜率由 `DRCRate` 折算、输出增益、攻击/释放 | 参数取自 profile，控制律为近似 |
+| 多段压缩 | 2 到 5 段 LR4 分频，每段阈值、参考上限、速率、增益，段内快压限；默认 2 段，按 profile 只有 Movie 与 Communication 打开 | 两段分频与参数取自 profile，段数可配 |
 | 低音增强 | 随音量在 `FreqHzAtMaxVolume` 与 `FreqHzWhenThresholdReached` 之间滑动，增益按 `GainMaxVolumeThreshold` 缩放 | 参数取自 profile |
 | 扬声器保护 | 250 Hz / 4 kHz 林克维茨-赖利三段分频，每段独立压缩，阈值取 profile 阈值表前 7 段的合并值 | 原版是频域 18 段逐段处理，此处为三段近似 |
 | 限制器 | 64 采样前瞻，立体声联动，天花板 -1 dBFS | 原版另有 clipper，此处保留 |
@@ -89,6 +90,9 @@ nahimic-tui
  L [############........]  -12.3 dB   R [##########..........]  -15.1 dB
  gain reduction   -3.2 dB    protection   -1.4 dB    sink volume  80%
 ```
+
+多段压缩那一行用左右键改段数（2 到 5），开关用空格。两段分频是精确平直的，
+段数往上会在分频点出现最多 1.4 dB 的凹陷，测试里量化过。
 
 按键：`1-4` 切模式，上下选行，空格开关，左右调增益或切预设，
 `p` 切预设，`m` 静音，`tab` 在渲染页与麦克风页之间切换，
