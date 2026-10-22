@@ -27,8 +27,8 @@ static void test_xover_transparency(void)
 {
     const float fs = 48000.f;
     const float freqs[] = { 80.f, 200.f, 400.f, 800.f, 1600.f, 3200.f, 6000.f, 12000.f };
-    for (int bands = 2; bands <= NH_MAX_BANDS; bands++) {
-        float xo[NH_MAX_BANDS - 1] = { 200.f, 800.f, 3200.f, 8000.f };
+    for (int bands = 2; bands <= NH_MB_BANDS; bands++) {
+        float xo[NH_MB_BANDS - 1] = { 200.f, 800.f, 3200.f, 8000.f };
         float worst = 0.f;
         for (unsigned f = 0; f < sizeof freqs / sizeof freqs[0]; f++) {
             nh_xover_t x;
@@ -36,7 +36,7 @@ static void test_xover_transparency(void)
             double sig = 0, out = 0;
             for (int n = 0; n < 48000; n++) {
                 float in = 0.3f * sinf(2.f * (float)M_PI * freqs[f] * (float)n / fs);
-                float b[NH_MAX_BANDS];
+                float b[NH_MB_BANDS];
                 nh_xover_run(&x, in, b);
                 float sum = 0.f;
                 for (int i = 0; i < bands; i++) sum += b[i];
@@ -62,8 +62,8 @@ static void test_comp_transparency(void)
 {
     const float fs = 48000.f;
     nh_mbcomp_t c;
-    nh_mbcomp_band_t cfg[NH_MAX_BANDS];
-    for (int i = 0; i < NH_MAX_BANDS; i++)
+    nh_mbcomp_band_t cfg[NH_MB_BANDS];
+    for (int i = 0; i < NH_MB_BANDS; i++)
         cfg[i] = (nh_mbcomp_band_t){ .thr_db = 20.f, .ref_db = 24.f, .rate = 1.f,
                                      .pre_gain_db = 0.f, .atk_s = 0.01f, .rel_s = 0.1f };
     float xo2[1] = { 200.f };
@@ -86,8 +86,8 @@ static void test_comp_curve(void)
 {
     const float fs = 48000.f;
     nh_mbcomp_t c;
-    nh_mbcomp_band_t cfg[NH_MAX_BANDS];
-    for (int i = 0; i < NH_MAX_BANDS; i++)
+    nh_mbcomp_band_t cfg[NH_MB_BANDS];
+    for (int i = 0; i < NH_MB_BANDS; i++)
         cfg[i] = (nh_mbcomp_band_t){ .thr_db = -36.f, .ref_db = -12.f, .rate = 0.5f,
                                      .pre_gain_db = 0.f, .atk_s = 0.005f, .rel_s = 0.15f };
     float xo2[1] = { 200.f };

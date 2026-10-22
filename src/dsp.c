@@ -347,7 +347,7 @@ void nh_xover_init(nh_xover_t *x, float fs, int bands, const float *xover)
 {
     memset(x, 0, sizeof(*x));
     if (bands < 2) bands = 2;
-    if (bands > NH_MAX_BANDS) bands = NH_MAX_BANDS;
+    if (bands > NH_MB_BANDS) bands = NH_MB_BANDS;
     x->bands = bands;
     const double q = 0.7071067811865476;
     for (int i = 0; i < bands - 1; i++) {
@@ -363,7 +363,7 @@ void nh_xover_init(nh_xover_t *x, float fs, int bands, const float *xover)
 
 void nh_xover_reset(nh_xover_t *x)
 {
-    for (int i = 0; i < NH_MAX_BANDS - 1; i++) {
+    for (int i = 0; i < NH_MB_BANDS - 1; i++) {
         for (int k = 0; k < 2; k++) {
             nh_bq_reset(&x->lp[i][k]);
             nh_bq_reset(&x->hp[i][k]);
@@ -392,7 +392,7 @@ void nh_mbcomp_init(nh_mbcomp_t *c, float fs, int bands, const float *xover,
 {
     memset(c, 0, sizeof(*c));
     if (bands < 1) bands = 1;
-    if (bands > NH_MAX_BANDS) bands = NH_MAX_BANDS;
+    if (bands > NH_MB_BANDS) bands = NH_MB_BANDS;
     c->bands = bands;
     c->out_gain_db = out_gain_db;
     for (int b = 0; b < bands; b++) {
@@ -415,7 +415,7 @@ void nh_mbcomp_reset(nh_mbcomp_t *c)
  * recombine. Keeping the gain stereo linked avoids image shift. */
 void nh_mbcomp_run(nh_mbcomp_t *c, float *l, float *r)
 {
-    float bl[NH_MAX_BANDS], br[NH_MAX_BANDS];
+    float bl[NH_MB_BANDS], br[NH_MB_BANDS];
     const float out_gain = nh_db_to_lin(c->out_gain_db);
 
     nh_xover_run(&c->xo[0], *l, bl);

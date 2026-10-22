@@ -153,13 +153,13 @@ void nh_split_reset(nh_split_t *s);
 /* Cascaded Linkwitz-Riley 4th order tree: band 0 = LP(x1), band i = HP(x_i-1)
  * then LP(x_i), last band = HP(x_N-1). The bands sum to the input (unity
  * magnitude), so an all-unity compressor stays transparent. */
-#define NH_MAX_BANDS 5
+#define NH_MB_BANDS 5
 
 typedef struct {
     int bands;
-    float xover[NH_MAX_BANDS - 1];
-    nh_bq_t lp[NH_MAX_BANDS - 1][2];
-    nh_bq_t hp[NH_MAX_BANDS - 1][2];
+    float xover[NH_MB_BANDS - 1];
+    nh_bq_t lp[NH_MB_BANDS - 1][2];
+    nh_bq_t hp[NH_MB_BANDS - 1][2];
 } nh_xover_t;
 
 void nh_xover_init(nh_xover_t *x, float fs, int bands, const float *xover);
@@ -176,9 +176,9 @@ typedef struct {
 
 typedef struct {
     int bands;
-    nh_mbcomp_band_t cfg[NH_MAX_BANDS];
-    nh_env_t env[NH_MAX_BANDS];
-    float gr_db[NH_MAX_BANDS];      /* smoothed compressor gain reduction */
+    nh_mbcomp_band_t cfg[NH_MB_BANDS];
+    nh_env_t env[NH_MB_BANDS];
+    float gr_db[NH_MB_BANDS];      /* smoothed compressor gain reduction */
     nh_xover_t xo[2];               /* per channel band split */
     float out_gain_db;
 } nh_mbcomp_t;
