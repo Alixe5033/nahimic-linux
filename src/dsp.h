@@ -260,4 +260,43 @@ void nh_nr_reset(nh_nr_t *nr);
  * (frame latency) */
 void nh_nr_run(nh_nr_t *nr, float *l, float *r);
 
+/* ---------------------------------------------- spectral speaker protection */
+/* Per band dynamic attenuation in the frequency domain, the shape the
+ * endpoint stage uses (fft_fwd_attenuator, attenuator, fft_rev_attenuator).
+ * The .nsx profiles carry exactly eighteen thresholds, so the chain runs
+ * eighteen bands. */
+#define NH_PROT_BANDS 18
+
+typedef struct {
+    float threshold_db[NH_PROT_BANDS];
+    float max_atten_db;      /* how far a band may be pulled down */
+    float attack_s, release_s;
+    int stereo_reduction;    /* 1 = pull down only the loud channel */
+} nh_prot_cfg_t;
+
+typedef struct {
+    nh_prot_cfg_t cfg;
+    int n, hop, bins;
+    nh_fft_t fft;
+    float *win;
+    float *frame[2], *wframe[2], *ola[2], *re[2], *im[2];
+    int bin_start[NH_PROT_BANDS];
+    int bin_count[NH_PROT_BANDS];
+    float env[2][NH_PROT_BANDS];
+    float gain_db[2][NH_PROT_BANDS];
+    float alpha_atk, alpha_rel;
+    float win_sum;           /* for turning bin power into dBFS */
+} nh_prot_t;
+
+/* band edges 40 Hz to 16 kHz logarithmically spaced, eighteen bands */
+void nh_prot_default_edges(float *edges, int *nbands);
+/* hop must match the block size the caller processes */
+int nh_prot_init(nh_prot_t *p, float fs, int hop, const nh_prot_cfg_t *cfg);
+void nh_prot_free(nh_prot_t *p);
+void nh_prot_reset(nh_prot_t *p);
+/* process exactly hop samples in place (one hop of latency) */
+void nh_prot_run(nh_prot_t *p, float *l, float *r);
+/* deepest attenuation currently applied, for the meters */
+float nh_prot_worst_db(const nh_prot_t *p);
+
 #endif

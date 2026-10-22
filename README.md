@@ -25,7 +25,7 @@ filter-chain 上，用原厂 .nsx 调音数据重建笔记本扬声器的处理�
 | DRC | 阈值、斜率由 `DRCRate` 折算、输出增益、攻击/释放 | 参数取自 profile，控制律为近似 |
 | 多段压缩 | 2 到 5 段 LR4 分频，每段阈值、参考上限、速率、增益，段内快压限；默认 2 段，按 profile 只有 Movie 与 Communication 打开 | 两段分频与参数取自 profile，段数可配 |
 | 低音增强 | 随音量在 `FreqHzAtMaxVolume` 与 `FreqHzWhenThresholdReached` 之间滑动，增益按 `GainMaxVolumeThreshold` 缩放 | 参数取自 profile |
-| 扬声器保护 | 250 Hz / 4 kHz 林克维茨-赖利三段分频，每段独立压缩，阈值取 profile 阈值表前 7 段的合并值 | 原版是频域 18 段逐段处理，此处为三段近似 |
+| 扬声器保护 | 频域 18 段逐段衰减：帧长取块长两倍、sqrt-Hann、50% 重叠，段能量换成 dBFS 后与阈值表逐段比较，超阈值即衰减，快压慢放，声道联动可关 | 33 段阈值表与 profile 里的 18 个数值一一对应；段划分取 40 Hz 到 16 kHz 的对数分度，是估计值 |
 | 限制器 | 64 采样前瞻，立体声联动，天花板 -1 dBFS | 原版另有 clipper，此处保留 |
 | 虚拟环绕、混响、AmbientNR、上混 | 未实现 | HRTF 数据已定位，见 REPORT 第 8 节 |
 

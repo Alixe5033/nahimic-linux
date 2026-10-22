@@ -211,6 +211,89 @@ static void test_nr(void)
     free(in); free(out);
 }
 
+
+/* 6. spectral protection: the band over its threshold is pulled down, a band
+ *    under it is left alone, and a wide open table is transparent */
+static void test_prot(void)
+{
+    const float fs = 48000.f;
+    nh_prot_cfg_t cfg;
+    memset(&cfg, 0, sizeof cfg);
+    for (int b = 0; b < NH_PROT_BANDS; b++) cfg.threshold_db[b] = 0.f;   /* wide open */
+    cfg.max_atten_db = 24.f;
+    cfg.attack_s = 0.002f;
+    cfg.release_s = 0.2f;
+    cfg.stereo_reduction = 1;
+
+    nh_prot_t p;
+    if (nh_prot_init(&p, fs, 512, &cfg) != 0) { check("protection initialises", 0, ""); return; }
+    const int hop = p.hop;
+    const int total = (int)(2.0f * fs);
+
+    /* tone at 1 kHz and 4 kHz, each -20 dBFS */
+    float *in = calloc((size_t)total, sizeof(float));
+    float *out = calloc((size_t)total, sizeof(float));
+    for (int i = 0; i < total; i++)
+        in[i] = 0.1f * sinf(2.f * (float)M_PI * 1000.f * (float)i / fs)
+              + 0.1f * sinf(2.f * (float)M_PI * 4000.f * (float)i / fs);
+
+    for (int pos = 0; pos + hop <= total; pos += hop) {
+        float l[1024], r[1024];
+        for (int i = 0; i < hop; i++) { l[i] = in[pos + i]; r[i] = in[pos + i]; }
+        nh_prot_run(&p, l, r);
+        for (int i = 0; i < hop; i++) out[pos + i] = l[i];
+    }
+
+    /* with the table wide open nothing may change */
+    double ei = 0, eo = 0;
+    for (int i = total / 2; i < total; i++) { ei += (double)in[i] * in[i]; eo += (double)out[i] * out[i]; }
+    float g = 10.f * log10f((float)(eo / ei));
+    char d0[80];
+    snprintf(d0, sizeof d0, "level change %+.2f dB, worst band %.1f dB", g, nh_prot_worst_db(&p));
+    check("an open protection table is transparent", fabsf(g) < 0.2f, d0);
+
+    /* now close the band that holds 1 kHz and leave the rest open */
+    nh_prot_cfg_t cfg2 = cfg;
+    for (int b = 0; b < NH_PROT_BANDS; b++) cfg2.threshold_db[b] = 0.f;
+    float edges[NH_PROT_BANDS + 1];
+    int nb = 0;
+    nh_prot_default_edges(edges, &nb);
+    for (int b = 0; b < NH_PROT_BANDS; b++)
+        if (1000.f >= edges[b] && 1000.f < edges[b + 1]) cfg2.threshold_db[b] = -45.f;
+    nh_prot_free(&p);
+    if (nh_prot_init(&p, fs, 512, &cfg2) != 0) { check("protection reinitialises", 0, ""); return; }
+
+    for (int pos = 0; pos + hop <= total; pos += hop) {
+        float l[1024], r[1024];
+        for (int i = 0; i < hop; i++) { l[i] = in[pos + i]; r[i] = in[pos + i]; }
+        nh_prot_run(&p, l, r);
+        for (int i = 0; i < hop; i++) out[pos + i] = l[i];
+    }
+
+    /* amplitude of each tone, phase free */
+    double a1i = 0, b1i = 0, a1o = 0, b1o = 0, a2i = 0, b2i = 0, a2o = 0, b2o = 0;
+    for (int i = total / 2; i < total; i++) {
+        double w1 = 2.0 * M_PI * 1000.0 * i / fs, w4 = 2.0 * M_PI * 4000.0 * i / fs;
+        a1i += in[i] * cos(w1); b1i += in[i] * sin(w1);
+        a1o += out[i] * cos(w1); b1o += out[i] * sin(w1);
+        a2i += in[i] * cos(w4); b2i += in[i] * sin(w4);
+        a2o += out[i] * cos(w4); b2o += out[i] * sin(w4);
+    }
+    float t1 = 20.f * log10f((float)(sqrt(a1o * a1o + b1o * b1o) + 1e-9) /
+                             (float)(sqrt(a1i * a1i + b1i * b1i) + 1e-9));
+    float t4 = 20.f * log10f((float)(sqrt(a2o * a2o + b2o * b2o) + 1e-9) /
+                             (float)(sqrt(a2i * a2i + b2i * b2i) + 1e-9));
+    char d1[96];
+    snprintf(d1, sizeof d1, "1 kHz %.1f dB, 4 kHz %+.1f dB", t1, t4);
+    check("the protected band is attenuated", t1 < -15.f, d1);
+    char d2[96];
+    snprintf(d2, sizeof d2, "4 kHz %+.2f dB", t4);
+    check("an open band is left alone", fabsf(t4) < 1.0f, d2);
+
+    nh_prot_free(&p);
+    free(in); free(out);
+}
+
 int main(void)
 {
     printf("== dsp unit tests ==\n");
@@ -219,6 +302,7 @@ int main(void)
     test_comp_curve();
     test_gate();
     test_nr();
+    test_prot();
     printf("%s\n", failures ? "DSP TESTS FAILED" : "DSP TESTS PASSED");
     return failures ? 1 : 0;
 }

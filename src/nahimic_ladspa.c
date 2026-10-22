@@ -94,7 +94,9 @@ typedef struct {
     nh_bq_t bass[2], treble[2], voice[2];
     nh_bq_t eq[NH_MAX_BANDS][2];
     nh_conv_t conv[2];
-    nh_split_t split[2];
+    nh_prot_t prot;
+    int prot_ready;
+    int a_prot_bands;
     nh_bq_t bass_dyn[2];
     nh_mbcomp_t comp;
     int comp_ready;
@@ -482,32 +484,8 @@ static void process_hop(nh_inst_t *s)
         }
     }
 
-    /* 4. three band speaker protection + limiter + clipper */
-    if (prot_on) {
-        /* thresholds: profile table low bands, fixed defaults elsewhere */
-        for (int j = 0; j < n; j++) {
-            float low[2], mid[2], high[2];
-            for (int ch = 0; ch < 2; ch++)
-                nh_split_run(&s->split[ch], s->pre[ch][j], &low[ch], &mid[ch], &high[ch]);
-
-            float pk[3];
-            pk[0] = fmaxf(fabsf(low[0]), fabsf(low[1]));
-            pk[1] = fmaxf(fabsf(mid[0]), fabsf(mid[1]));
-            pk[2] = fmaxf(fabsf(high[0]), fabsf(high[1]));
-
-            float g[3];
-            for (int b = 0; b < 3; b++) {
-                float env = nh_env_run(&s->prot_env[b], pk[b]);
-                float lvl = nh_lin_to_db(env);
-                float gr = lvl > s->prot_thr[b] ? s->prot_thr[b] - lvl : 0.f;
-                if (gr < s->prot_gr_db[b]) s->prot_gr_db[b] += (gr - s->prot_gr_db[b]) * 0.25f;
-                else s->prot_gr_db[b] += (gr - s->prot_gr_db[b]) * 0.02f;
-                g[b] = nh_db_to_lin(s->prot_gr_db[b]);
-            }
-            for (int ch = 0; ch < 2; ch++)
-                s->pre[ch][j] = low[ch] * g[0] + mid[ch] * g[1] + high[ch] * g[2];
-        }
-    }
+    /* 4. eighteen band spectral protection, then the limiter and clipper */
+    if (prot_on && s->prot_ready) nh_prot_run(&s->prot, s->pre[0], s->pre[1]);
 
     for (int j = 0; j < n; j++) {
         float xl = s->pre[0][j], xr = s->pre[1][j];
@@ -548,7 +526,7 @@ static void process_hop(nh_inst_t *s)
         s->ctl->meter_rms_l = s->rms[0];
         s->ctl->meter_rms_r = s->rms[1];
         s->ctl->meter_gr_db = s->drc_gr_db;
-        s->ctl->meter_prot_db = fminf(fminf(s->prot_gr_db[0], s->prot_gr_db[1]), s->prot_gr_db[2]);
+        s->ctl->meter_prot_db = s->prot_ready ? nh_prot_worst_db(&s->prot) : 0.f;
         s->ctl->alive = 1;
     }
     (void)mode;
@@ -593,8 +571,21 @@ static void *nh_instantiate(const LADSPA_Descriptor *d, unsigned long fs)
         if (nh_conv_init(&s->conv[ch], ch ? s->prof->fir_right : s->prof->fir_left,
                          NAHIMIC_FIR_TAPS, HOP) != 0)
             goto fail;
-        nh_split_init(&s->split[ch], s->fs, 250.f, 4000.f);
     }
+    {
+        nh_prot_cfg_t pc;
+        memset(&pc, 0, sizeof pc);
+        for (int b = 0; b < NH_PROT_BANDS; b++) {
+            pc.threshold_db[b] = (b < s->prof->atten_bands)
+                ? s->prof->atten_threshold_db[b] : 0.f;
+        }
+        pc.max_atten_db = nh_ini_get_float(&s->ini, "protect_max_db", 24.f);
+        pc.attack_s = nh_ini_get_float(&s->ini, "protect_attack_s", 0.002f);
+        pc.release_s = nh_ini_get_float(&s->ini, "protect_release_s", 0.2f);
+        pc.stereo_reduction = s->prof->dev->atten_stereo;
+        if (nh_prot_init(&s->prot, s->fs, HOP, &pc) == 0) s->prot_ready = 1;
+    }
+
     nh_env_init(&s->drc_env, s->prof->dev->drc_attack_s, s->prof->dev->drc_release_s, s->fs);
     for (int b = 0; b < 3; b++) nh_env_init(&s->prot_env[b], 0.005f, 0.08f, s->fs);
 
@@ -642,10 +633,11 @@ static void nh_activate(LADSPA_Handle h)
         nh_bq_reset(&s->treble[ch]);
         nh_bq_reset(&s->voice[ch]);
         for (int b = 0; b < NH_MAX_BANDS; b++) nh_bq_reset(&s->eq[b][ch]);
-        nh_split_reset(&s->split[ch]);
+
         nh_bq_reset(&s->bass_dyn[ch]);
     }
     if (s->comp_ready) nh_mbcomp_reset(&s->comp);
+    if (s->prot_ready) nh_prot_reset(&s->prot);
 }
 
 static void nh_run(LADSPA_Handle h, unsigned long n)
@@ -708,6 +700,7 @@ static void nh_cleanup(LADSPA_Handle h)
     if (s->ctl) s->ctl->alive = 0;
     ctl_close(s);
     for (int ch = 0; ch < 2; ch++) nh_conv_free(&s->conv[ch]);
+    if (s->prot_ready) nh_prot_free(&s->prot);
     nh_ini_free(&s->ini);
     free(s);
 }

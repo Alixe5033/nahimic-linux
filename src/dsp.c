@@ -699,3 +699,173 @@ void nh_nr_run(nh_nr_t *nr, float *l, float *r)
         for (int i = n - hop; i < n; i++) nr->ola[ch][i] = 0.f;
     }
 }
+
+/* ---------------------------------------------- spectral speaker protection */
+
+void nh_prot_default_edges(float *edges, int *nbands)
+{
+    /* 40 Hz to 16 kHz, eighteen bands: a ratio of about 1.4, half an octave */
+    const int nb = NH_PROT_BANDS;
+    const double lo = 40.0, hi = 16000.0;
+    double ratio = pow(hi / lo, 1.0 / (double)nb);
+    for (int i = 0; i <= nb; i++) edges[i] = (float)(lo * pow(ratio, (double)i));
+    if (nbands) *nbands = nb;
+}
+
+int nh_prot_init(nh_prot_t *p, float fs, int hop, const nh_prot_cfg_t *cfg)
+{
+    memset(p, 0, sizeof(*p));
+    p->cfg = *cfg;
+    if (hop < 64) hop = 256;
+    p->hop = hop;
+    p->n = hop * 2;
+    p->bins = p->n / 2 + 1;
+    if (nh_fft_init(&p->fft, p->n) != 0) return -1;
+
+    p->win = calloc((size_t)p->n, sizeof(float));
+    for (int ch = 0; ch < 2; ch++) {
+        p->frame[ch] = calloc((size_t)p->n, sizeof(float));
+        p->wframe[ch] = calloc((size_t)p->n, sizeof(float));
+        p->ola[ch] = calloc((size_t)p->n, sizeof(float));
+        p->re[ch] = calloc((size_t)p->n, sizeof(float));
+        p->im[ch] = calloc((size_t)p->n, sizeof(float));
+        if (!p->frame[ch] || !p->wframe[ch] || !p->ola[ch] || !p->re[ch] || !p->im[ch])
+            return -1;
+    }
+    if (!p->win) return -1;
+    for (int i = 0; i < p->n; i++) {
+        double h = 0.5 * (1.0 - cos(2.0 * M_PI * i / p->n));
+        p->win[i] = (float)sqrt(h);
+    }
+
+    float edges[NH_PROT_BANDS + 1];
+    int nb = 0;
+    nh_prot_default_edges(edges, &nb);
+    float bin_hz = fs / (float)p->n;
+    for (int b = 0; b < NH_PROT_BANDS; b++) {
+        int lo = (int)ceilf(edges[b] / bin_hz);
+        int hi = (int)floorf(edges[b + 1] / bin_hz);
+        if (lo < 1) lo = 1;
+        if (hi < lo) hi = lo;
+        if (hi > p->bins - 1) hi = p->bins - 1;
+        p->bin_start[b] = lo;
+        p->bin_count[b] = hi - lo + 1;
+    }
+
+    double wsum = 0.0;
+    for (int i = 0; i < p->n; i++) wsum += p->win[i];
+    p->win_sum = (float)wsum;
+
+    p->alpha_atk = cfg->attack_s > 0.f
+        ? (float)(1.0 - exp(-(double)p->hop / (cfg->attack_s * fs))) : 1.f;
+    p->alpha_rel = cfg->release_s > 0.f
+        ? (float)(1.0 - exp(-(double)p->hop / (cfg->release_s * fs))) : 1.f;
+
+    nh_prot_reset(p);
+    return 0;
+}
+
+void nh_prot_free(nh_prot_t *p)
+{
+    nh_fft_free(&p->fft);
+    free(p->win);
+    for (int ch = 0; ch < 2; ch++) {
+        free(p->frame[ch]); free(p->wframe[ch]); free(p->ola[ch]);
+        free(p->re[ch]); free(p->im[ch]);
+    }
+    memset(p, 0, sizeof(*p));
+}
+
+void nh_prot_reset(nh_prot_t *p)
+{
+    for (int ch = 0; ch < 2; ch++) {
+        memset(p->frame[ch], 0, (size_t)p->n * sizeof(float));
+        memset(p->wframe[ch], 0, (size_t)p->n * sizeof(float));
+        memset(p->ola[ch], 0, (size_t)p->n * sizeof(float));
+    }
+    for (int ch = 0; ch < 2; ch++)
+        for (int b = 0; b < NH_PROT_BANDS; b++) { p->env[ch][b] = 0.f; p->gain_db[ch][b] = 0.f; }
+}
+
+float nh_prot_worst_db(const nh_prot_t *p)
+{
+    float worst = 0.f;
+    for (int ch = 0; ch < 2; ch++)
+        for (int b = 0; b < NH_PROT_BANDS; b++)
+            if (p->gain_db[ch][b] < worst) worst = p->gain_db[ch][b];
+    return worst;
+}
+
+void nh_prot_run(nh_prot_t *p, float *l, float *r)
+{
+    const int n = p->n, hop = p->hop;
+
+    for (int ch = 0; ch < 2; ch++) {
+        const float *src = ch ? r : l;
+        for (int i = 0; i < n - hop; i++) p->frame[ch][i] = p->frame[ch][i + hop];
+        for (int i = 0; i < hop; i++) p->frame[ch][n - hop + i] = src[i];
+        for (int i = 0; i < n; i++) p->wframe[ch][i] = p->frame[ch][i] * p->win[i];
+        nh_fft_run(&p->fft, p->wframe[ch], NULL, p->re[ch], p->im[ch], 0);
+    }
+
+    /* band levels from the bin powers, then one gain per band */
+    float band_gain[2][NH_PROT_BANDS];
+    for (int b = 0; b < NH_PROT_BANDS; b++) {
+        int lo = p->bin_start[b], cnt = p->bin_count[b];
+        float lvl[2];
+        for (int ch = 0; ch < 2; ch++) {
+            float acc = 0.f;
+            for (int k = lo; k < lo + cnt; k++)
+                acc += p->re[ch][k] * p->re[ch][k] + p->im[ch][k] * p->im[ch][k];
+            /* a bin centred sine of amplitude A gives |X| = A * sum(w) / 2, so
+             * this turns the band power back into a dBFS level */
+            float amp = 2.f * sqrtf(acc) / (p->win_sum > 0.f ? p->win_sum : 1.f);
+            float pw = amp * amp;
+            /* one pole envelope, fast up slow down */
+            float a = pw > p->env[ch][b] ? p->alpha_atk : p->alpha_rel;
+            p->env[ch][b] += (pw - p->env[ch][b]) * a;
+            lvl[ch] = nh_lin_to_db(sqrtf(p->env[ch][b]));
+        }
+
+        for (int ch = 0; ch < 2; ch++) {
+            /* with stereo reduction the linked level decides for both
+             * channels, otherwise each channel protects itself */
+            float use = p->cfg.stereo_reduction ? fmaxf(lvl[0], lvl[1]) : lvl[ch];
+            float target = p->cfg.threshold_db[b] - use;
+            if (target > 0.f) target = 0.f;
+            if (target < -p->cfg.max_atten_db) target = -p->cfg.max_atten_db;
+            float a = target < p->gain_db[ch][b] ? 0.35f : p->alpha_rel;
+            p->gain_db[ch][b] += (target - p->gain_db[ch][b]) * a;
+            band_gain[ch][b] = nh_db_to_lin(p->gain_db[ch][b]);
+        }
+    }
+
+    for (int b = 0; b < NH_PROT_BANDS; b++) {
+        int lo = p->bin_start[b], cnt = p->bin_count[b];
+        for (int ch = 0; ch < 2; ch++) {
+            float g = band_gain[ch][b];
+            for (int k = lo; k < lo + cnt; k++) {
+                p->re[ch][k] *= g;
+                p->im[ch][k] *= g;
+                if (k > 0 && k < n - k) {
+                    p->re[ch][n - k] *= g;
+                    p->im[ch][n - k] *= g;
+                }
+            }
+        }
+    }
+
+    for (int ch = 0; ch < 2; ch++) {
+        float out[2048];
+        nh_fft_run(&p->fft, p->re[ch], p->im[ch], out, NULL, 1);
+        for (int i = 0; i < n; i++) p->ola[ch][i] += out[i] * p->win[i];
+    }
+    for (int i = 0; i < hop; i++) {
+        l[i] = p->ola[0][i];
+        r[i] = p->ola[1][i];
+    }
+    for (int ch = 0; ch < 2; ch++) {
+        for (int i = 0; i < n - hop; i++) p->ola[ch][i] = p->ola[ch][i + hop];
+        for (int i = n - hop; i < n; i++) p->ola[ch][i] = 0.f;
+    }
+}
