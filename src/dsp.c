@@ -12,6 +12,8 @@
 #ifndef M_PI
 #define M_PI 3.14159265358979323846
 #endif
+#define LIMIT_CEIL_LOCAL 0.891f
+
 #ifndef M_LN2
 #define M_LN2 0.69314718055994530942
 #endif
@@ -337,4 +339,163 @@ void nh_split_run(nh_split_t *s, float x, float *low, float *mid, float *high)
     hi = nh_bq_run(&s->hphi[1], hi);
 
     *low = l; *mid = m; *high = hi;
+}
+
+/* ------------------------------------------------------- N band crossover */
+
+void nh_xover_init(nh_xover_t *x, float fs, int bands, const float *xover)
+{
+    memset(x, 0, sizeof(*x));
+    if (bands < 2) bands = 2;
+    if (bands > NH_MAX_BANDS) bands = NH_MAX_BANDS;
+    x->bands = bands;
+    const double q = 0.7071067811865476;
+    for (int i = 0; i < bands - 1; i++) {
+        x->xover[i] = xover[i];
+        nh_bq_coef_t lp = nh_bq_design(BQ_LPF, xover[i], q, 0, 1, fs);
+        nh_bq_coef_t hp = nh_bq_design(BQ_HPF, xover[i], q, 0, 1, fs);
+        for (int k = 0; k < 2; k++) {
+            x->lp[i][k].c = lp; x->lp[i][k].z1 = x->lp[i][k].z2 = 0.f;
+            x->hp[i][k].c = hp; x->hp[i][k].z1 = x->hp[i][k].z2 = 0.f;
+        }
+    }
+}
+
+void nh_xover_reset(nh_xover_t *x)
+{
+    for (int i = 0; i < NH_MAX_BANDS - 1; i++) {
+        for (int k = 0; k < 2; k++) {
+            nh_bq_reset(&x->lp[i][k]);
+            nh_bq_reset(&x->hp[i][k]);
+        }
+    }
+}
+
+void nh_xover_run(nh_xover_t *x, float in, float *out)
+{
+    float rest = in;
+    for (int i = 0; i < x->bands - 1; i++) {
+        float lp = nh_bq_run(&x->lp[i][0], rest);
+        lp = nh_bq_run(&x->lp[i][1], lp);
+        float hp = nh_bq_run(&x->hp[i][0], rest);
+        hp = nh_bq_run(&x->hp[i][1], hp);
+        out[i] = lp;
+        rest = hp;
+    }
+    out[x->bands - 1] = rest;
+}
+
+/* ------------------------------------------------- multiband compressor */
+
+void nh_mbcomp_init(nh_mbcomp_t *c, float fs, int bands, const float *xover,
+                    const nh_mbcomp_band_t *cfg, float out_gain_db)
+{
+    memset(c, 0, sizeof(*c));
+    if (bands < 1) bands = 1;
+    if (bands > NH_MAX_BANDS) bands = NH_MAX_BANDS;
+    c->bands = bands;
+    c->out_gain_db = out_gain_db;
+    for (int b = 0; b < bands; b++) {
+        c->cfg[b] = cfg[b];
+        nh_env_init(&c->env[b], cfg[b].atk_s, cfg[b].rel_s, fs);
+    }
+    for (int ch = 0; ch < 2; ch++) nh_xover_init(&c->xo[ch], fs, bands, xover);
+}
+
+void nh_mbcomp_reset(nh_mbcomp_t *c)
+{
+    for (int b = 0; b < c->bands; b++) {
+        c->env[b].env = 0.f;
+        c->gr_db[b] = 0.f;
+    }
+    for (int ch = 0; ch < 2; ch++) nh_xover_reset(&c->xo[ch]);
+}
+
+/* Split both channels, derive one gain per band from the louder channel, then
+ * recombine. Keeping the gain stereo linked avoids image shift. */
+void nh_mbcomp_run(nh_mbcomp_t *c, float *l, float *r)
+{
+    float bl[NH_MAX_BANDS], br[NH_MAX_BANDS];
+    const float out_gain = nh_db_to_lin(c->out_gain_db);
+
+    nh_xover_run(&c->xo[0], *l, bl);
+    nh_xover_run(&c->xo[1], *r, br);
+
+    float yl = 0.f, yr = 0.f;
+    for (int b = 0; b < c->bands; b++) {
+        const nh_mbcomp_band_t *k = &c->cfg[b];
+        float pk = fmaxf(fabsf(bl[b]), fabsf(br[b]));
+        float env = nh_env_run(&c->env[b], pk);
+        float lvl = nh_lin_to_db(env);
+        float gr = 0.f;
+        if (lvl > k->thr_db) {
+            float out_level = k->thr_db + (lvl - k->thr_db) * k->rate;
+            if (out_level > k->ref_db) out_level = k->ref_db;   /* reference ceiling */
+            gr = out_level - lvl;
+        }
+        if (gr < c->gr_db[b]) c->gr_db[b] += (gr - c->gr_db[b]) * 0.35f;   /* clamp fast */
+        else c->gr_db[b] += (gr - c->gr_db[b]) * 0.02f;                    /* recover slow */
+
+        float g = nh_db_to_lin(c->gr_db[b] + k->pre_gain_db);
+        yl += bl[b] * g;
+        yr += br[b] * g;
+    }
+
+    /* fast per-band style peak protection on the sum, then the output gain */
+    float pk = fmaxf(fabsf(yl), fabsf(yr));
+    if (pk > LIMIT_CEIL_LOCAL) {
+        float want = LIMIT_CEIL_LOCAL / pk;
+        yl *= want;
+        yr *= want;
+    }
+    *l = yl * out_gain;
+    *r = yr * out_gain;
+}
+
+/* ------------------------------------------------------------ noise gate */
+
+void nh_gate_init(nh_gate_t *g, float fs, const nh_gate_cfg_t *cfg)
+{
+    memset(g, 0, sizeof(*g));
+    g->cfg = *cfg;
+    nh_env_init(&g->env, 0.001f, 0.05f, fs);
+    g->atk = cfg->atk_s > 0.f ? (float)(1.0 - exp(-1.0 / (cfg->atk_s * (double)fs))) : 1.f;
+    g->rel = cfg->rel_s > 0.f ? (float)(1.0 - exp(-1.0 / (cfg->rel_s * (double)fs))) : 0.0001f;
+    g->gain_lin = 1.f;
+    g->floor_db = -90.f;
+    g->open = 1;
+}
+
+void nh_gate_reset(nh_gate_t *g)
+{
+    g->env.env = 0.f;
+    g->gain_lin = 1.f;
+    g->floor_db = -90.f;
+    g->open = 1;
+}
+
+void nh_gate_run(nh_gate_t *g, float *l, float *r, float fs)
+{
+    (void)fs;
+    float pk = fmaxf(fabsf(*l), fabsf(*r));
+    float env = nh_env_run(&g->env, pk);
+    float lvl = nh_lin_to_db(env);
+
+    /* track the noise floor: fall instantly, rise slowly (about 6 dB/s) */
+    if (lvl < g->floor_db) g->floor_db = lvl;
+    else g->floor_db += 0.0002f;
+
+    float thr = g->cfg.auto_thr ? g->floor_db + g->cfg.offset_db : g->cfg.manual_thr_db;
+
+    /* 3 dB hysteresis so the gate does not chatter on steady noise */
+    if (!g->open && lvl > thr) g->open = 1;
+    else if (g->open && lvl < thr - 3.f) g->open = 0;
+
+    float target = g->open ? 1.f : nh_db_to_lin(-g->cfg.depth_db);
+    float k = (target > g->gain_lin) ? g->atk : g->rel;
+    g->gain_lin += (target - g->gain_lin) * k;
+    g->gain_db = nh_lin_to_db(g->gain_lin);
+
+    *l *= g->gain_lin;
+    *r *= g->gain_lin;
 }

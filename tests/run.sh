@@ -33,6 +33,10 @@ echo "== build =="
 make -s all || exit 1
 
 echo
+echo "== test 0: dsp primitives (crossover, compressor, gate) =="
+if ! ./dsp-test; then fail=1; fi
+
+echo
 echo "== test 1: device FIR response (chain reduced to the 2048 tap convolver) =="
 rm -f /dev/shm/nahimic-linux-ctl
 XDG_CONFIG_HOME="$CFG" ./offline-test --so ./nahimic_ladspa.so --probe > "$CFG/probe.tsv" 2>&1

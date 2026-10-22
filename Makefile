@@ -6,13 +6,16 @@ LDLIBS  ?= -lm
 DSP_SRC = src/dsp.c src/ini.c src/device.c
 HEADERS = src/dsp.h src/ctl.h src/ini.h src/device.h src/profiles.h src/ladspa.h
 
-all: nahimic_ladspa.so nahimic-tui offline-test ctl-dump
+all: nahimic_ladspa.so nahimic-tui offline-test ctl-dump dsp-test
 
 nahimic_ladspa.so: src/nahimic_ladspa.c $(DSP_SRC) $(HEADERS)
 	$(CC) $(CFLAGS) $(LDFLAGS) -shared -o $@ src/nahimic_ladspa.c $(DSP_SRC) $(LDLIBS)
 
 offline-test: host/offline.c $(DSP_SRC) $(HEADERS)
 	$(CC) $(CFLAGS) -o $@ host/offline.c $(DSP_SRC) -ldl $(LDLIBS)
+
+dsp-test: tests/dsp_test.c src/dsp.c $(HEADERS)
+	$(CC) $(CFLAGS) -fvisibility=default -o $@ tests/dsp_test.c src/dsp.c $(LDLIBS)
 
 ctl-dump: tools/ctl-dump.c src/ctl.h
 	$(CC) $(CFLAGS) -fvisibility=default -o $@ tools/ctl-dump.c $(LDLIBS)
@@ -34,6 +37,6 @@ install: all
 	./install.sh
 
 clean:
-	rm -f nahimic_ladspa.so nahimic-tui offline-test ctl-dump
+	rm -f nahimic_ladspa.so nahimic-tui offline-test ctl-dump dsp-test
 
 .PHONY: all clean profiles check install

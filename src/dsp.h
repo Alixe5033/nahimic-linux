@@ -149,4 +149,71 @@ void nh_split_init(nh_split_t *s, float fs, float lo, float hi);
 void nh_split_run(nh_split_t *s, float x, float *low, float *mid, float *high);
 void nh_split_reset(nh_split_t *s);
 
+/* ------------------------------------------------------- N band crossover */
+/* Cascaded Linkwitz-Riley 4th order tree: band 0 = LP(x1), band i = HP(x_i-1)
+ * then LP(x_i), last band = HP(x_N-1). The bands sum to the input (unity
+ * magnitude), so an all-unity compressor stays transparent. */
+#define NH_MAX_BANDS 5
+
+typedef struct {
+    int bands;
+    float xover[NH_MAX_BANDS - 1];
+    nh_bq_t lp[NH_MAX_BANDS - 1][2];
+    nh_bq_t hp[NH_MAX_BANDS - 1][2];
+} nh_xover_t;
+
+void nh_xover_init(nh_xover_t *x, float fs, int bands, const float *xover);
+void nh_xover_reset(nh_xover_t *x);
+/* splits one sample into `bands` outputs */
+void nh_xover_run(nh_xover_t *x, float in, float *out);
+
+/* ------------------------------------------------- multiband compressor */
+/* Per band: static curve (threshold, reference ceiling, rate, pre gain),
+ * envelope with attack/release, then a fast peak limiter, then the sum. */
+typedef struct {
+    float thr_db, ref_db, rate, pre_gain_db, atk_s, rel_s;
+} nh_mbcomp_band_t;
+
+typedef struct {
+    int bands;
+    nh_mbcomp_band_t cfg[NH_MAX_BANDS];
+    nh_env_t env[NH_MAX_BANDS];
+    float gr_db[NH_MAX_BANDS];      /* smoothed compressor gain reduction */
+    nh_xover_t xo[2];               /* per channel band split */
+    float out_gain_db;
+} nh_mbcomp_t;
+
+void nh_mbcomp_init(nh_mbcomp_t *c, float fs, int bands, const float *xover,
+                    const nh_mbcomp_band_t *cfg, float out_gain_db);
+void nh_mbcomp_reset(nh_mbcomp_t *c);
+/* one stereo sample pair; writes the processed pair */
+void nh_mbcomp_run(nh_mbcomp_t *c, float *l, float *r);
+
+/* ------------------------------------------------------------ noise gate */
+/* Downward expander with optional automatic threshold tracking the noise
+ * floor, and a depth floor instead of hard mute. */
+typedef struct {
+    float manual_thr_db;
+    float offset_db;      /* auto mode: threshold above the tracked floor */
+    float depth_db;       /* attenuation when closed */
+    float atk_s, rel_s;
+    int auto_thr;
+} nh_gate_cfg_t;
+
+typedef struct {
+    nh_gate_cfg_t cfg;
+    nh_env_t env;
+    float floor_db;
+    float gain_lin;
+    float gain_db;
+    float open_db;
+    int open;
+    float atk, rel;
+} nh_gate_t;
+
+void nh_gate_init(nh_gate_t *g, float fs, const nh_gate_cfg_t *cfg);
+void nh_gate_reset(nh_gate_t *g);
+/* stereo linked: pass the louder of the two channels for detection */
+void nh_gate_run(nh_gate_t *g, float *l, float *r, float fs);
+
 #endif
