@@ -1,0 +1,39 @@
+CC      ?= cc
+CFLAGS  ?= -O2 -g -Wall -Wextra -std=c11 -fPIC -fvisibility=hidden -Isrc
+LDFLAGS ?=
+LDLIBS  ?= -lm
+
+DSP_SRC = src/dsp.c src/ini.c
+HEADERS = src/dsp.h src/ctl.h src/ini.h src/profiles.h src/ladspa.h
+
+all: nahimic_ladspa.so nahimic-tui offline-test ctl-dump
+
+nahimic_ladspa.so: src/nahimic_ladspa.c $(DSP_SRC) $(HEADERS)
+	$(CC) $(CFLAGS) $(LDFLAGS) -shared -o $@ src/nahimic_ladspa.c $(DSP_SRC) $(LDLIBS)
+
+offline-test: host/offline.c $(DSP_SRC) $(HEADERS)
+	$(CC) $(CFLAGS) -o $@ host/offline.c $(DSP_SRC) -ldl $(LDLIBS)
+
+ctl-dump: tools/ctl-dump.c src/ctl.h
+	$(CC) $(CFLAGS) -fvisibility=default -o $@ tools/ctl-dump.c $(LDLIBS)
+
+nahimic-tui: tui/nahimic-tui.c src/ini.c src/ini.h src/ctl.h
+	$(CC) $(CFLAGS) -fvisibility=default -o $@ tui/nahimic-tui.c src/ini.c $(LDLIBS)
+
+profiles:
+	python3 tools/gen_profiles.py \
+	  --device "$(DEVICE)" \
+	  --profiles "$(PROFILES)" \
+	  --presets "$(PRESETS)" \
+	  --out src/profiles.h
+
+check: all
+	./tests/run.sh
+
+install: all
+	./install.sh
+
+clean:
+	rm -f nahimic_ladspa.so nahimic-tui offline-test ctl-dump
+
+.PHONY: all clean profiles check install

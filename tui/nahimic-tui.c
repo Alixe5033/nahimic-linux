@@ -1,0 +1,494 @@
+/* nahimic-tui: terminal control panel for the Nahimic Linux filter.
+ *
+ * Talks to the LADSPA plugin through /dev/shm/nahimic-linux-ctl (see ctl.h).
+ * No graphics, no dependencies: ANSI escapes plus termios raw mode.
+ *
+ *   q quit   s save   1-4 mode   space toggle   <-/-> adjust   p preset
+ */
+#define _GNU_SOURCE
+#include <ctype.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <math.h>
+#include <signal.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <sys/select.h>
+#include <termios.h>
+#include <time.h>
+#include <unistd.h>
+
+#include <stdarg.h>
+
+#include "ctl.h"
+#include "ini.h"
+#include "profiles.h"
+
+static struct termios g_saved_term;
+static volatile sig_atomic_t g_quit;
+
+static void on_signal(int sig) { (void)sig; g_quit = 1; }
+
+static void term_raw(void)
+{
+    struct termios t;
+    tcgetattr(STDIN_FILENO, &g_saved_term);
+    t = g_saved_term;
+    t.c_lflag &= (tcflag_t)~(ICANON | ECHO);
+    t.c_cc[VMIN] = 0;
+    t.c_cc[VTIME] = 0;
+    tcsetattr(STDIN_FILENO, TCSANOW, &t);
+    printf("\033[?25l\033[2J");
+    fflush(stdout);
+}
+
+static void term_restore(void)
+{
+    printf("\033[?25h\033[0m\033[2J\033[H");
+    fflush(stdout);
+    tcsetattr(STDIN_FILENO, TCSANOW, &g_saved_term);
+}
+
+/* ------------------------------------------------------------------ state */
+
+enum {
+    ROW_BASS = 0,
+    ROW_TREBLE,
+    ROW_VOICE,
+    ROW_PRESET,
+    ROW_DRC,
+    ROW_PROTECT,
+    ROW_LIMITER,
+    ROW_INGAIN,
+    ROW_OUTGAIN,
+    ROW_MUTE,
+    ROW_COUNT
+};
+
+static const char *row_label[ROW_COUNT] = {
+    "Bass boost", "Treble boost", "Voice boost", "Equalizer",
+    "Volume stabilizer", "Speaker protection", "Limiter",
+    "Input gain", "Output gain", "Mute"
+};
+
+typedef struct {
+    nh_ctl_t *ctl;
+    int fd;
+    int row;
+    nh_ini_t ini;
+    const char *cfg_path;
+    float sink_volume;
+    time_t last_volume_poll;
+    char status[128];
+    time_t status_until;
+} app_t;
+
+static void set_status(app_t *a, const char *fmt, ...)
+{
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(a->status, sizeof a->status, fmt, ap);
+    va_end(ap);
+    a->status_until = time(NULL) + 3;
+}
+
+/* ------------------------------------------------------------ shm access */
+
+static int ctl_attach(app_t *a)
+{
+    int fd = open(NH_CTL_PATH, O_RDWR | O_CREAT, 0666);
+    if (fd < 0) return -1;
+    struct stat st;
+    if (fstat(fd, &st) != 0) { close(fd); return -1; }
+    if ((size_t)st.st_size < sizeof(nh_ctl_t)) {
+        if (ftruncate(fd, (off_t)sizeof(nh_ctl_t)) != 0) { close(fd); return -1; }
+    }
+    void *p = mmap(NULL, sizeof(nh_ctl_t), PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    if (p == MAP_FAILED) { close(fd); return -1; }
+    a->ctl = p;
+    a->fd = fd;
+
+    if (a->ctl->magic != NH_CTL_MAGIC) {
+        nh_ctl_defaults(a->ctl);
+    } else {
+        /* keep whatever state exists, we are taking ownership now */
+    }
+    if (a->ctl->num_modes == 0) {
+        a->ctl->num_modes = NAHIMIC_NUM_MODES;
+        for (int m = 0; m < NAHIMIC_NUM_MODES; m++)
+            snprintf(a->ctl->mode_name[m], NH_NAME_LEN, "%s", nahimic_mode_names[m]);
+    }
+    if (a->ctl->num_presets == 0) {
+        a->ctl->num_presets = NAHIMIC_NUM_PRESETS;
+        for (int i = 0; i < NAHIMIC_NUM_PRESETS; i++) {
+            snprintf(a->ctl->preset_name[i], NH_NAME_LEN, "%s", nahimic_presets[i].name);
+            a->ctl->preset_mode[i] = -1;
+            for (int m = 0; m < NAHIMIC_NUM_MODES; m++)
+                if (!strcmp(nahimic_presets[i].mode, nahimic_mode_names[m]))
+                    a->ctl->preset_mode[i] = m;
+            for (int b = 0; b < NAHIMIC_NUM_EQ_BANDS; b++)
+                a->ctl->preset_gain[i][b] = nahimic_presets[i].gain_db[b];
+        }
+    }
+    a->ctl->tui_attached = 1;
+    return 0;
+}
+
+static void load_ini_into_ctl(app_t *a)
+{
+    nh_ctl_t *c = a->ctl;
+    nh_ini_init(&a->ini);
+    a->cfg_path = nh_config_path();
+    nh_ini_load(&a->ini, a->cfg_path);
+
+    static const char *keys[NH_SW_COUNT] = { "bypass", "mute", "bass", "treble",
+                                             "voice", "eq", "drc", "protect", "limiter" };
+    c->mode = nh_ini_get_int(&a->ini, "mode", c->mode);
+    for (int i = 0; i < NH_SW_COUNT; i++) {
+        int def = (i == NH_SW_BYPASS || i == NH_SW_MUTE) ? 0 : 1;
+        c->sw[i] = nh_ini_get_int(&a->ini, keys[i], def);
+    }
+    c->eq_preset = nh_ini_get_int(&a->ini, "eq_preset", c->eq_preset);
+    c->bass_gain_db = nh_ini_get_float(&a->ini, "bass_gain_db", 0.f);
+    c->treble_gain_db = nh_ini_get_float(&a->ini, "treble_gain_db", 0.f);
+    c->voice_gain_db = nh_ini_get_float(&a->ini, "voice_gain_db", 0.f);
+    c->in_gain_db = nh_ini_get_float(&a->ini, "in_gain_db", c->in_gain_db);
+    c->out_gain_db = nh_ini_get_float(&a->ini, "out_gain_db", c->out_gain_db);
+    for (int i = 0; i < NH_MAX_BANDS; i++) {
+        char key[32];
+        snprintf(key, sizeof key, "eq_band%d", i);
+        c->eq_custom[i] = nh_ini_get_float(&a->ini, key, c->eq_custom[i]);
+    }
+}
+
+static void save_ini(app_t *a)
+{
+    nh_ctl_t *c = a->ctl;
+    static const char *keys[NH_SW_COUNT] = { "bypass", "mute", "bass", "treble",
+                                             "voice", "eq", "drc", "protect", "limiter" };
+    nh_ini_set_int(&a->ini, "mode", c->mode);
+    for (int i = 0; i < NH_SW_COUNT; i++) nh_ini_set_int(&a->ini, keys[i], c->sw[i]);
+    nh_ini_set_int(&a->ini, "eq_preset", c->eq_preset);
+    nh_ini_set_float(&a->ini, "bass_gain_db", c->bass_gain_db);
+    nh_ini_set_float(&a->ini, "treble_gain_db", c->treble_gain_db);
+    nh_ini_set_float(&a->ini, "voice_gain_db", c->voice_gain_db);
+    nh_ini_set_float(&a->ini, "in_gain_db", c->in_gain_db);
+    nh_ini_set_float(&a->ini, "out_gain_db", c->out_gain_db);
+    for (int i = 0; i < NH_MAX_BANDS; i++) {
+        char key[32];
+        snprintf(key, sizeof key, "eq_band%d", i);
+        nh_ini_set_float(&a->ini, key, c->eq_custom[i]);
+    }
+    if (nh_ini_save(&a->ini, a->cfg_path, "nahimic-linux settings") == 0)
+        set_status(a, "saved to %s", a->cfg_path);
+    else
+        set_status(a, "save failed: %s", strerror(errno));
+}
+
+/* --------------------------------------------------------------- drawing */
+
+static void bar(char *dst, size_t cap, float lin)
+{
+    float db = lin > 1e-6f ? 20.f * log10f(lin) : -60.f;
+    if (db < -60.f) db = -60.f;
+    if (db > 0.f) db = 0.f;
+    int n = (int)((db + 60.f) / 60.f * 20.f);
+    if (n < 0) n = 0;
+    if (n > 20) n = 20;
+    int i = 0;
+    for (; i < n && i < (int)cap - 1; i++) dst[i] = '#';
+    for (; i < 20 && i < (int)cap - 1; i++) dst[i] = '.';
+    dst[i] = 0;
+}
+
+static const char *mode_name(nh_ctl_t *c, int mode)
+{
+    if (mode >= 0 && mode < c->num_modes && c->mode_name[mode][0])
+        return c->mode_name[mode];
+    return "?";
+}
+
+static void draw(app_t *a)
+{
+    nh_ctl_t *c = a->ctl;
+    char buf[4096];
+    int o = 0;
+
+    o += snprintf(buf + o, sizeof buf - o, "\033[H");
+    o += snprintf(buf + o, sizeof buf - o,
+                  "\033[1m Nahimic Linux\033[0m   %s   CPU %4.1f%%   %s\n",
+                  c->device, c->cpu_load * 100.f, c->alive ? "plugin: active" : "plugin: not connected");
+    o += snprintf(buf + o, sizeof buf - o, "\033[2m%s\033[0m\n\n",
+                  "reimplements the APO4 device chain: FIR + EQ + DRC + protection + limiter");
+
+    o += snprintf(buf + o, sizeof buf - o, " Mode   ");
+    for (int m = 0; m < c->num_modes && m < NH_MAX_MODES; m++) {
+        if (m == c->mode)
+            o += snprintf(buf + o, sizeof buf - o, "\033[7m %d %s \033[0m ", m + 1, mode_name(c, m));
+        else
+            o += snprintf(buf + o, sizeof buf - o, " %d %s  ", m + 1, mode_name(c, m));
+    }
+    o += snprintf(buf + o, sizeof buf - o, "\n\n");
+
+    /* switches and gains */
+    for (int r = 0; r < ROW_COUNT; r++) {
+        const char *sel = (r == a->row) ? "\033[7m" : "";
+        const char *selend = (r == a->row) ? "\033[0m" : "";
+        char value[64] = "";
+
+        switch (r) {
+        case ROW_BASS:
+            snprintf(value, sizeof value, "%+5.1f dB%s", c->bass_gain_db, c->sw[NH_SW_BASS] ? "" : "  (off)");
+            break;
+        case ROW_TREBLE:
+            snprintf(value, sizeof value, "%+5.1f dB%s", c->treble_gain_db, c->sw[NH_SW_TREBLE] ? "" : "  (off)");
+            break;
+        case ROW_VOICE:
+            snprintf(value, sizeof value, "%+5.1f dB%s", c->voice_gain_db, c->sw[NH_SW_VOICE] ? "" : "  (off)");
+            break;
+        case ROW_PRESET:
+            if (c->eq_preset >= 0 && c->eq_preset < c->num_presets)
+                snprintf(value, sizeof value, "%s  [%s]", c->preset_name[c->eq_preset],
+                         c->sw[NH_SW_EQ] ? "on" : "off");
+            else
+                snprintf(value, sizeof value, "Custom  [%s]", c->sw[NH_SW_EQ] ? "on" : "off");
+            break;
+        case ROW_DRC:
+            snprintf(value, sizeof value, "%s", c->sw[NH_SW_DRC] ? "on" : "off");
+            break;
+        case ROW_PROTECT:
+            snprintf(value, sizeof value, "%s", c->sw[NH_SW_PROTECT] ? "on" : "off");
+            break;
+        case ROW_LIMITER:
+            snprintf(value, sizeof value, "%s", c->sw[NH_SW_LIMITER] ? "on" : "off");
+            break;
+        case ROW_INGAIN:
+            snprintf(value, sizeof value, "%+5.1f dB", c->in_gain_db);
+            break;
+        case ROW_OUTGAIN:
+            snprintf(value, sizeof value, "%+5.1f dB", c->out_gain_db);
+            break;
+        case ROW_MUTE:
+            snprintf(value, sizeof value, "%s", c->sw[NH_SW_MUTE] ? "MUTED" : "not muted");
+            break;
+        }
+        o += snprintf(buf + o, sizeof buf - o, " %s %-20s %s%s\n", sel, row_label[r], value, selend);
+    }
+
+    char bl[32], br[32];
+    bar(bl, sizeof bl, c->meter_peak_l);
+    bar(br, sizeof br, c->meter_peak_r);
+    o += snprintf(buf + o, sizeof buf - o, "\n L [%s] %6.1f dB   R [%s] %6.1f dB\n",
+                  bl, c->meter_peak_l > 1e-6f ? 20.f * log10f(c->meter_peak_l) : -60.f, br,
+                  c->meter_peak_r > 1e-6f ? 20.f * log10f(c->meter_peak_r) : -60.f);
+    o += snprintf(buf + o, sizeof buf - o, " gain reduction %6.1f dB    protection %6.1f dB    sink volume %3.0f%%\n",
+                  c->meter_gr_db, c->meter_prot_db, a->sink_volume * 100.f);
+
+    if (time(NULL) < a->status_until)
+        o += snprintf(buf + o, sizeof buf - o, "\n \033[7m %s \033[0m\n", a->status);
+    else
+        o += snprintf(buf + o, sizeof buf - o, "\n\n");
+
+    o += snprintf(buf + o, sizeof buf - o,
+                  "\033[2m 1-4 mode   up/down select   space toggle   left/right adjust   "
+                  "p preset   m mute   s save   q quit\033[0m\n");
+    fputs(buf, stdout);
+    fflush(stdout);
+}
+
+/* ------------------------------------------------------------------ input */
+
+static void cycle_preset(app_t *a, int dir)
+{
+    nh_ctl_t *c = a->ctl;
+    int list[NH_MAX_PRESETS + 1];
+    int n = 0;
+    list[n++] = NH_PRESET_CUSTOM;                 /* custom is always available */
+    for (int i = 0; i < c->num_presets && n <= NH_MAX_PRESETS; i++)
+        if (c->preset_mode[i] == c->mode) list[n++] = i;
+
+    int pos = 0;
+    for (int i = 0; i < n; i++)
+        if (list[i] == c->eq_preset) { pos = i; break; }
+
+    pos = (pos + dir + n) % n;
+    c->eq_preset = list[pos];
+
+    if (c->eq_preset >= 0 && c->eq_preset < c->num_presets)
+        set_status(a, "%s: %s", mode_name(c, c->mode), c->preset_name[c->eq_preset]);
+    else
+        set_status(a, "%s: custom EQ", mode_name(c, c->mode));
+}
+
+static void preset_for_mode(app_t *a)
+{
+    nh_ctl_t *c = a->ctl;
+    if (c->eq_preset >= 0 && c->eq_preset < c->num_presets &&
+        c->preset_mode[c->eq_preset] == c->mode)
+        return;
+    c->eq_preset = NH_PRESET_CUSTOM;
+}
+
+static void adjust(app_t *a, int dir)
+{
+    nh_ctl_t *c = a->ctl;
+    float step = 0.5f;
+    switch (a->row) {
+    case ROW_BASS:
+        c->bass_gain_db = fmaxf(-12.f, fminf(12.f, c->bass_gain_db + dir * step));
+        if (c->bass_gain_db != 0.f) c->sw[NH_SW_BASS] = 1;
+        set_status(a, "bass offset %+.1f dB", c->bass_gain_db);
+        break;
+    case ROW_TREBLE:
+        c->treble_gain_db = fmaxf(-12.f, fminf(12.f, c->treble_gain_db + dir * step));
+        if (c->treble_gain_db != 0.f) c->sw[NH_SW_TREBLE] = 1;
+        set_status(a, "treble offset %+.1f dB", c->treble_gain_db);
+        break;
+    case ROW_VOICE:
+        c->voice_gain_db = fmaxf(-12.f, fminf(12.f, c->voice_gain_db + dir * step));
+        if (c->voice_gain_db != 0.f) c->sw[NH_SW_VOICE] = 1;
+        set_status(a, "voice offset %+.1f dB", c->voice_gain_db);
+        break;
+    case ROW_PRESET:
+        cycle_preset(a, dir);
+        break;
+    case ROW_INGAIN:
+        c->in_gain_db = fmaxf(-24.f, fminf(12.f, c->in_gain_db + dir * step));
+        set_status(a, "input gain %+.1f dB", c->in_gain_db);
+        break;
+    case ROW_OUTGAIN:
+        c->out_gain_db = fmaxf(-24.f, fminf(12.f, c->out_gain_db + dir * step));
+        set_status(a, "output gain %+.1f dB", c->out_gain_db);
+        break;
+    default:
+        break;
+    }
+}
+
+static void toggle(app_t *a)
+{
+    nh_ctl_t *c = a->ctl;
+    switch (a->row) {
+    case ROW_BASS: c->sw[NH_SW_BASS] ^= 1; set_status(a, "bass %s", c->sw[NH_SW_BASS] ? "on" : "off"); break;
+    case ROW_TREBLE: c->sw[NH_SW_TREBLE] ^= 1; set_status(a, "treble %s", c->sw[NH_SW_TREBLE] ? "on" : "off"); break;
+    case ROW_VOICE: c->sw[NH_SW_VOICE] ^= 1; set_status(a, "voice %s", c->sw[NH_SW_VOICE] ? "on" : "off"); break;
+    case ROW_PRESET: c->sw[NH_SW_EQ] ^= 1; set_status(a, "equalizer %s", c->sw[NH_SW_EQ] ? "on" : "off"); break;
+    case ROW_DRC: c->sw[NH_SW_DRC] ^= 1; set_status(a, "volume stabilizer %s", c->sw[NH_SW_DRC] ? "on" : "off"); break;
+    case ROW_PROTECT: c->sw[NH_SW_PROTECT] ^= 1; set_status(a, "protection %s", c->sw[NH_SW_PROTECT] ? "on" : "off"); break;
+    case ROW_LIMITER: c->sw[NH_SW_LIMITER] ^= 1; set_status(a, "limiter %s", c->sw[NH_SW_LIMITER] ? "on" : "off"); break;
+    case ROW_MUTE: c->sw[NH_SW_MUTE] ^= 1; set_status(a, "%s", c->sw[NH_SW_MUTE] ? "muted" : "unmuted"); break;
+    default: break;
+    }
+}
+
+/* sink volume feeds the volume dependent bass enhancement */
+static void poll_volume(app_t *a)
+{
+    time_t now = time(NULL);
+    if (now == a->last_volume_poll) return;
+    a->last_volume_poll = now;
+    if (getenv("NAHIMIC_NO_VOLUME")) return;
+    FILE *p = popen("wpctl get-volume @DEFAULT_AUDIO_SINK@ 2>/dev/null", "r");
+    if (!p) return;
+    char line[128];
+    if (fgets(line, sizeof line, p)) {
+        float v = 0.f;
+        if (sscanf(line, "Volume: %f", &v) == 1 && v >= 0.f && v <= 1.5f)
+            a->sink_volume = v;
+    }
+    pclose(p);
+    a->ctl->volume = a->sink_volume;
+}
+
+static int read_key(void)
+{
+    unsigned char c;
+    if (read(STDIN_FILENO, &c, 1) != 1) return -1;
+    if (c == 0x1b) {
+        unsigned char seq[2];
+        fd_set fds;
+        struct timeval tv = { 0, 50 };
+        FD_ZERO(&fds);
+        FD_SET(STDIN_FILENO, &fds);
+        if (select(STDIN_FILENO + 1, &fds, NULL, NULL, &tv) <= 0) return 0x1b;
+        if (read(STDIN_FILENO, &seq[0], 1) != 1) return 0x1b;
+        if (seq[0] != '[') return 0x1b;
+        if (read(STDIN_FILENO, &seq[1], 1) != 1) return 0x1b;
+        if (seq[1] == 'A') return 'k';
+        if (seq[1] == 'B') return 'j';
+        if (seq[1] == 'C') return 'l';
+        if (seq[1] == 'D') return 'h';
+        return 0x1b;
+    }
+    return c;
+}
+
+int main(int argc, char **argv)
+{
+    (void)argc; (void)argv;
+    app_t a;
+    memset(&a, 0, sizeof a);
+    a.sink_volume = 1.f;
+
+    if (ctl_attach(&a) != 0) {
+        fprintf(stderr, "cannot attach to %s: %s\n", NH_CTL_PATH, strerror(errno));
+        return 1;
+    }
+    load_ini_into_ctl(&a);
+    a.ctl->volume = a.sink_volume;
+
+    signal(SIGINT, on_signal);
+    signal(SIGTERM, on_signal);
+    term_raw();
+
+    int dirty = 1;
+    while (!g_quit) {
+        poll_volume(&a);
+        if (dirty) { draw(&a); dirty = 0; }
+
+        fd_set fds;
+        struct timeval tv = { 0, 100000 };
+        FD_ZERO(&fds);
+        FD_SET(STDIN_FILENO, &fds);
+        if (select(STDIN_FILENO + 1, &fds, NULL, NULL, &tv) <= 0) { dirty = 1; continue; }
+
+        int k = read_key();
+        if (k < 0) break;
+        switch (k) {
+        case 'q': g_quit = 1; break;
+        case 'j': a.row = (a.row + 1) % ROW_COUNT; break;
+        case 'k': a.row = (a.row + ROW_COUNT - 1) % ROW_COUNT; break;
+        case 'h': adjust(&a, -1); break;
+        case 'l': adjust(&a, +1); break;
+        case ' ': case '\r': case '\n': toggle(&a); break;
+        case 'm': a.ctl->sw[NH_SW_MUTE] ^= 1;
+                  set_status(&a, "%s", a.ctl->sw[NH_SW_MUTE] ? "muted" : "unmuted"); break;
+        case 'p': cycle_preset(&a, +1); break;
+        case 'P': cycle_preset(&a, -1); break;
+        case 's': save_ini(&a); break;
+        case '1': case '2': case '3': case '4':
+            a.ctl->mode = k - '1';
+            preset_for_mode(&a);
+            set_status(&a, "mode: %s", mode_name(a.ctl, a.ctl->mode));
+            break;
+        case 'r':
+            nh_ctl_defaults(a.ctl);
+            a.ctl->tui_attached = 1;
+            load_ini_into_ctl(&a);
+            set_status(&a, "reset to defaults");
+            break;
+        default: break;
+        }
+        dirty = 1;
+    }
+
+    a.ctl->tui_attached = 0;
+    term_restore();
+    munmap(a.ctl, sizeof(nh_ctl_t));
+    close(a.fd);
+    nh_ini_free(&a.ini);
+    return 0;
+}

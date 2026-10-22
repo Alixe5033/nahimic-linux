@@ -1,0 +1,643 @@
+/* nahimic-linux: LADSPA plugin implementing the Nahimic APO4 device chain.
+ *
+ * Signal order follows g_RenderGlobal_desc from NahimicAPO4.dll:
+ *   input gain -> bass/treble/voice shelving -> 10 band EQ -> device
+ *   optimisation FIR (partitioned convolution) -> DRC -> output gain ->
+ *   volume dependent bass enhancement -> 3 band speaker protection ->
+ *   limiter -> clipper
+ *
+ * Live state (mode, switches, gains, meters) is exchanged with the TUI through
+ * a small POSIX shared memory block, see ctl.h. With no TUI running the plugin
+ * falls back to $XDG_CONFIG_HOME/nahimic-linux/config.ini and its built-ins.
+ */
+#define _GNU_SOURCE
+#include <errno.h>
+#include <math.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <fcntl.h>
+#include <time.h>
+#include <unistd.h>
+
+#include "ctl.h"
+#include "dsp.h"
+#include "ini.h"
+#include "ladspa.h"
+#include "profiles.h"
+
+#define HOP 256
+#define LOOKAHEAD 64
+#define LIMIT_CEIL 0.891f  /* -1 dBFS */
+
+static void *nh_instantiate(const LADSPA_Descriptor *d, unsigned long fs);
+static void nh_connect_port(LADSPA_Handle h, unsigned long port, float *data);
+static void nh_activate(LADSPA_Handle h);
+static void nh_run(LADSPA_Handle h, unsigned long n);
+static void nh_cleanup(LADSPA_Handle h);
+
+/* Four audio ports only. A control port here is dangerous: the filter-chain
+ * host does not honour LADSPA_HINT_DEFAULT_0 and sets an unset control to its
+ * upper bound, which turned a "Bypass" port into a permanently active bypass
+ * and made every setting inaudible while the meters kept moving. */
+static const LADSPA_PortDescriptor nh_ports[] = {
+    LADSPA_PORT_INPUT | LADSPA_PORT_AUDIO,
+    LADSPA_PORT_INPUT | LADSPA_PORT_AUDIO,
+    LADSPA_PORT_OUTPUT | LADSPA_PORT_AUDIO,
+    LADSPA_PORT_OUTPUT | LADSPA_PORT_AUDIO,
+};
+
+static const char *nh_port_names[] = {
+    "Input L", "Input R", "Output L", "Output R",
+};
+
+static const LADSPA_PortRangeHint nh_hints[] = {
+    { 0, 0, 0 }, { 0, 0, 0 }, { 0, 0, 0 }, { 0, 0, 0 },
+};
+
+static const LADSPA_Descriptor nh_descriptor = {
+    0x4E484D01, "nahimic_apo4_chain", LADSPA_PROPERTY_HARD_RT_CAPABLE,
+    "Nahimic APO4 device chain (Linux port)", "nahimic-linux", "GPL-2.0-or-later",
+    4, nh_ports, nh_port_names, nh_hints, NULL,
+    nh_instantiate, nh_connect_port, nh_activate, nh_run, NULL, NULL, NULL, nh_cleanup,
+};
+
+typedef struct {
+    float fs;
+    int hop;
+
+    /* ports */
+    const float *in[2];
+    float *out[2];
+    int bypass_flag;
+
+    /* shared control */
+    nh_ctl_t *ctl;
+    int ctl_fd;
+    dev_t ctl_dev;
+    ino_t ctl_ino;
+    int ctl_checked;
+
+    /* config fallback */
+    nh_ini_t ini;
+
+    /* protection thresholds in dBFS per split band */
+    float prot_thr[3];
+    float attack_s, release_s;
+
+    /* engines */
+    nh_bq_t bass[2], treble[2], voice[2];
+    nh_bq_t eq[NH_MAX_BANDS][2];
+    nh_conv_t conv[2];
+    nh_split_t split[2];
+    nh_bq_t bass_dyn[2];
+    float a_bass_dyn;
+
+    /* current vs applied parameter set */
+    float a_bass, a_treble, a_voice;
+    float a_eq[NH_MAX_BANDS];
+    int a_mode, a_preset;
+    float a_in_gain, a_out_gain;
+
+    /* dynamic state */
+    nh_env_t drc_env;
+    float drc_gr_db;
+    nh_env_t prot_env[3];
+    float prot_gr_db[3];
+    nh_ramp_t in_ramp, out_ramp;
+    float bass_dyn_gain_db;
+
+    /* limiter */
+    float la[2][LOOKAHEAD];
+    int la_pos;
+    float lim_gain;
+    float lim_atk, lim_rel;
+
+    /* block buffers */
+    float inb[2][HOP], pre[2][HOP], outb[2][HOP];
+    int fill;
+
+    /* meters */
+    float peak[2], rms[2];
+    double cpu_acc;
+    struct timespec cpu_win_start;
+    int have_win;
+    int hops_since_check;
+} nh_inst_t;
+
+/* --------------------------------------------------------------- helpers */
+
+static float mode_bass_db(int mode, const nh_ctl_t *c, int sw_on)
+{
+    if (!sw_on) return 0.f;
+    const nahimic_mode_t *m = &nahimic_modes[mode % NAHIMIC_NUM_MODES];
+    float base = m->bass_state > 0.5f ? m->bass_gain : 0.f;
+    return base + (c ? c->bass_gain_db : 0.f);
+}
+
+static float mode_treble_db(int mode, const nh_ctl_t *c, int sw_on)
+{
+    if (!sw_on) return 0.f;
+    const nahimic_mode_t *m = &nahimic_modes[mode % NAHIMIC_NUM_MODES];
+    float base = m->treble_state > 0.5f ? m->treble_gain : 0.f;
+    return base + (c ? c->treble_gain_db : 0.f);
+}
+
+static float mode_voice_db(int mode, const nh_ctl_t *c, int sw_on)
+{
+    if (!sw_on) return 0.f;
+    const nahimic_mode_t *m = &nahimic_modes[mode % NAHIMIC_NUM_MODES];
+    float base = m->voice_state > 0.5f ? m->voice_gain : 0.f;
+    return base + (c ? c->voice_gain_db : 0.f);
+}
+
+static void eq_target_db(nh_inst_t *s, const nh_ctl_t *c, float *dst)
+{
+    (void)s;
+    if (c && c->eq_preset >= 0 && c->eq_preset < NAHIMIC_NUM_PRESETS) {
+        for (int i = 0; i < NAHIMIC_NUM_EQ_BANDS; i++)
+            dst[i] = nahimic_presets[c->eq_preset].gain_db[i];
+        return;
+    }
+    for (int i = 0; i < NAHIMIC_NUM_EQ_BANDS; i++)
+        dst[i] = c ? c->eq_custom[i] : 0.f;
+}
+
+static void set_shelf(nh_bq_t *bq, int type, double freq, double gain_db, double s, double fs)
+{
+    bq->c = nh_bq_design(type, freq, 0, gain_db, s, fs);
+}
+
+/* ------------------------------------------------------------- ctl attach */
+
+static void ctl_close(nh_inst_t *s)
+{
+    if (s->ctl) munmap(s->ctl, sizeof(nh_ctl_t));
+    if (s->ctl_fd >= 0) close(s->ctl_fd);
+    s->ctl = NULL;
+    s->ctl_fd = -1;
+}
+
+static void ctl_open(nh_inst_t *s)
+{
+    ctl_close(s);
+    int fd = open(NH_CTL_PATH, O_RDWR);
+    int created = 0;
+    if (fd < 0) {
+        fd = open(NH_CTL_PATH, O_RDWR | O_CREAT, 0666);
+        created = 1;
+    }
+    if (fd < 0) return;
+    struct stat st;
+    if (fstat(fd, &st) != 0) { close(fd); return; }
+    if ((size_t)st.st_size < sizeof(nh_ctl_t)) {
+        if (ftruncate(fd, (off_t)sizeof(nh_ctl_t)) != 0) { close(fd); return; }
+        created = 1;
+    }
+    void *p = mmap(NULL, sizeof(nh_ctl_t), PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    if (p == MAP_FAILED) { close(fd); return; }
+    s->ctl = p;
+    s->ctl_fd = fd;
+    s->ctl_dev = st.st_dev;
+    s->ctl_ino = st.st_ino;
+    if (created || s->ctl->magic != NH_CTL_MAGIC) nh_ctl_defaults(s->ctl);
+    /* the block is not authoritative until a TUI announces itself */
+
+    char name[NH_NAME_LEN];
+    snprintf(name, sizeof name, "%s", nahimic_device.use_fir ? "APO4 device profile" : "APO4 no FIR");
+    snprintf(s->ctl->device, NH_NAME_LEN, "%s", name);
+    s->ctl->num_modes = NAHIMIC_NUM_MODES;
+    s->ctl->num_presets = NAHIMIC_NUM_PRESETS;
+    for (int i = 0; i < NAHIMIC_NUM_MODES; i++)
+        snprintf(s->ctl->mode_name[i], NH_NAME_LEN, "%s", nahimic_mode_names[i]);
+    for (int i = 0; i < NAHIMIC_NUM_PRESETS; i++) {
+        snprintf(s->ctl->preset_name[i], NH_NAME_LEN, "%s", nahimic_presets[i].name);
+        s->ctl->preset_mode[i] = -1;
+        for (int m = 0; m < NAHIMIC_NUM_MODES; m++)
+            if (!strcmp(nahimic_presets[i].mode, nahimic_mode_names[m])) s->ctl->preset_mode[i] = m;
+        for (int b = 0; b < NAHIMIC_NUM_EQ_BANDS; b++)
+            s->ctl->preset_gain[i][b] = nahimic_presets[i].gain_db[b];
+    }
+    s->ctl->alive = 1;
+    s->ctl->sample_rate = s->fs;
+    s->ctl->hop = s->hop;
+}
+
+/* Re-attach if the TUI recreated the object (its inode changes). */
+static void ctl_maybe_reopen(nh_inst_t *s)
+{
+    struct stat st;
+    if (stat(NH_CTL_PATH, &st) != 0) {
+        if (s->ctl) ctl_close(s);
+        return;
+    }
+    if (!s->ctl || st.st_ino != s->ctl_ino) ctl_open(s);
+}
+
+/* ------------------------------------------------------------- parameters */
+
+typedef struct {
+    int mode, sw[NH_SW_COUNT], preset;
+    float bass, treble, voice, in_gain, out_gain, volume;
+    int have;
+} nh_params_t;
+
+static void read_params(nh_inst_t *s, nh_params_t *p)
+{
+    memset(p, 0, sizeof(*p));
+    if (s->ctl && s->ctl->magic == NH_CTL_MAGIC && s->ctl->tui_attached) {
+        p->have = 1;
+        p->mode = s->ctl->mode;
+        for (int i = 0; i < NH_SW_COUNT; i++) p->sw[i] = s->ctl->sw[i];
+        p->preset = s->ctl->eq_preset;
+        p->bass = mode_bass_db(p->mode, s->ctl, p->sw[NH_SW_BASS]);
+        p->treble = mode_treble_db(p->mode, s->ctl, p->sw[NH_SW_TREBLE]);
+        p->voice = mode_voice_db(p->mode, s->ctl, p->sw[NH_SW_VOICE]);
+        p->in_gain = s->ctl->in_gain_db;
+        p->out_gain = s->ctl->out_gain_db;
+        p->volume = s->ctl->volume;
+        if (!p->sw[NH_SW_EQ]) p->preset = -2; /* forced flat */
+        return;
+    }
+    /* fallback: ini / built-in */
+    p->have = 0;
+    p->mode = nh_ini_get_int(&s->ini, "mode", 0);
+    for (int i = 0; i < NH_SW_COUNT; i++) {
+        static const char *keys[NH_SW_COUNT] = { "bypass", "mute", "bass", "treble",
+                                                 "voice", "eq", "drc", "protect", "limiter" };
+        /* bypass and mute default to off, every enhancement defaults to on */
+        int def = (i == NH_SW_BYPASS || i == NH_SW_MUTE) ? 0 : 1;
+        p->sw[i] = nh_ini_get_int(&s->ini, keys[i], def);
+    }
+    p->preset = nh_ini_get_int(&s->ini, "eq_preset", -1);
+    p->bass = mode_bass_db(p->mode, NULL, p->sw[NH_SW_BASS]);
+    p->treble = mode_treble_db(p->mode, NULL, p->sw[NH_SW_TREBLE]);
+    p->voice = mode_voice_db(p->mode, NULL, p->sw[NH_SW_VOICE]);
+    p->in_gain = nh_ini_get_float(&s->ini, "in_gain_db", nahimic_device.master_in_gain);
+    p->out_gain = nh_ini_get_float(&s->ini, "out_gain_db", nahimic_device.master_out_gain);
+    p->volume = nh_ini_get_float(&s->ini, "volume", 1.f);
+}
+
+static void apply_params(nh_inst_t *s, const nh_params_t *p)
+{
+    const double fs = s->fs;
+
+    if (p->bass != s->a_bass) {
+        for (int ch = 0; ch < 2; ch++)
+            set_shelf(&s->bass[ch], BQ_LOWSHELF, nahimic_device.bass_boost_freq,
+                      p->bass, 1.0, fs);
+        s->a_bass = p->bass;
+    }
+    if (p->treble != s->a_treble) {
+        /* TrebleBoostFrequencyHz is not pinned by the device profile; the app
+         * uses a fixed 8 kHz corner for the stream treble control. */
+        for (int ch = 0; ch < 2; ch++)
+            set_shelf(&s->treble[ch], BQ_HIGHSHELF, 8000.0, p->treble, 1.0, fs);
+        s->a_treble = p->treble;
+    }
+    if (p->voice != s->a_voice) {
+        for (int ch = 0; ch < 2; ch++)
+            s->voice[ch].c = nh_bq_design(BQ_PEAK, 2500.0, 1.0, p->voice, 1.0, fs);
+        s->a_voice = p->voice;
+    }
+
+    float eq_db[NH_MAX_BANDS];
+    eq_target_db(s, s->ctl, eq_db);
+    if (p->preset == -2) memset(eq_db, 0, sizeof eq_db);
+    for (int b = 0; b < NAHIMIC_NUM_EQ_BANDS; b++) {
+        if (eq_db[b] != s->a_eq[b]) {
+            for (int ch = 0; ch < 2; ch++)
+                s->eq[b][ch].c = nh_bq_design(BQ_PEAK, nahimic_eq_band_hz[b], 1.4,
+                                              eq_db[b], 1.0, fs);
+            s->a_eq[b] = eq_db[b];
+        }
+    }
+
+    nh_ramp_set(&s->in_ramp, nh_db_to_lin(p->in_gain), 0.002f);
+    nh_ramp_set(&s->out_ramp, nh_db_to_lin(p->out_gain), 0.002f);
+
+    if (p->mode != s->a_mode) {
+        s->drc_gr_db = 0.f;
+        s->a_mode = p->mode;
+    }
+    s->a_preset = p->preset;
+}
+
+/* ----------------------------------------------------------------- engine */
+
+static void process_hop(nh_inst_t *s)
+{
+    const int n = s->hop;
+    nh_params_t p;
+    read_params(s, &p);
+    apply_params(s, &p);
+
+    const int mode = (p.mode >= 0 && p.mode < NAHIMIC_NUM_MODES) ? p.mode : 0;
+    const int drc_on = p.sw[NH_SW_DRC] && nahimic_device.drc_state;
+    const int prot_on = p.sw[NH_SW_PROTECT] && nahimic_device.atten_state;
+    const int lim_on = p.sw[NH_SW_LIMITER] && nahimic_device.limiter_state;
+    const float mute = p.sw[NH_SW_MUTE] ? 0.f : 1.f;
+    s->bypass_flag = p.sw[NH_SW_BYPASS];
+
+    /* volume dependent bass enhancement: corner slides from freq_max at zero
+     * volume to freq_thr at the threshold, gain scales with the same ratio */
+    if (nahimic_device.bass_enh_state) {
+        float thr = nahimic_device.bass_enh_vol_thr > 0.f ? nahimic_device.bass_enh_vol_thr : 0.15f;
+        float k = thr > 0.f ? (thr - p.volume) / thr : 0.f;
+        if (k < 0.f) k = 0.f;
+        if (k > 1.f) k = 1.f;
+        float gain_db = nahimic_device.bass_enh_gain_db * k;
+        float freq = nahimic_device.bass_enh_freq_max +
+                     (nahimic_device.bass_enh_freq_thr - nahimic_device.bass_enh_freq_max) * k;
+        if (fabsf(gain_db - s->a_bass_dyn) > 0.01f) {
+            for (int ch = 0; ch < 2; ch++)
+                set_shelf(&s->bass_dyn[ch], BQ_LOWSHELF, freq, gain_db, 0.9, s->fs);
+            s->a_bass_dyn = gain_db;
+        }
+    } else if (s->a_bass_dyn != 0.f) {
+        for (int ch = 0; ch < 2; ch++)
+            set_shelf(&s->bass_dyn[ch], BQ_LOWSHELF, nahimic_device.bass_enh_freq_max, 0.0, 0.9, s->fs);
+        s->a_bass_dyn = 0.f;
+    }
+
+    /* 1. static chain: gains, shelves, EQ */
+    for (int j = 0; j < n; j++) {
+        float gl = nh_ramp_next(&s->in_ramp) * mute;
+        float gr = gl;
+        for (int ch = 0; ch < 2; ch++) {
+            float x = s->inb[ch][j] * (ch ? gr : gl);
+            x = nh_bq_run(&s->bass[ch], x);
+            x = nh_bq_run(&s->treble[ch], x);
+            x = nh_bq_run(&s->voice[ch], x);
+            for (int b = 0; b < NAHIMIC_NUM_EQ_BANDS; b++)
+                x = nh_bq_run(&s->eq[b][ch], x);
+            s->pre[ch][j] = x;
+        }
+    }
+
+    /* 2. device optimisation FIR, 2048 taps, partitioned convolution */
+    if (nahimic_device.use_fir) {
+        nh_conv_run(&s->conv[0], s->pre[0], s->pre[0]);
+        nh_conv_run(&s->conv[1], s->pre[1], s->pre[1]);
+    }
+
+    /* 3. dynamics on the reconstructed blocks */
+    float peak_in = 0.f;
+    for (int ch = 0; ch < 2; ch++)
+        for (int j = 0; j < n; j++) {
+            float a = fabsf(s->pre[ch][j]);
+            if (a > peak_in) peak_in = a;
+        }
+
+    float drc_target = 1.f;
+    if (drc_on) {
+        float lvl_db = nh_lin_to_db(peak_in);
+        float thr = nahimic_device.drc_threshold_db;
+        float slope = 1.f - nahimic_device.drc_rate;
+        if (slope < 0.f) slope = 0.f;
+        if (slope > 1.f) slope = 1.f;
+        float over = lvl_db - thr;
+        float gr_db = over > 0.f ? -over * slope : 0.f;
+        if (gr_db < s->drc_gr_db) s->drc_gr_db = gr_db;          /* fast down */
+        else s->drc_gr_db += (gr_db - s->drc_gr_db) * 0.02f;      /* slow up */
+        drc_target = nh_db_to_lin(s->drc_gr_db + nahimic_device.drc_output_gain_db);
+    }
+
+    for (int j = 0; j < n; j++) {
+        float g = nh_ramp_next(&s->out_ramp);
+        for (int ch = 0; ch < 2; ch++) {
+            float x = s->pre[ch][j] * drc_target * g;
+            if (s->a_bass_dyn != 0.f) x = nh_bq_run(&s->bass_dyn[ch], x);
+            s->pre[ch][j] = x;
+        }
+    }
+
+    /* 4. three band speaker protection + limiter + clipper */
+    if (prot_on) {
+        /* thresholds: profile table low bands, fixed defaults elsewhere */
+        for (int j = 0; j < n; j++) {
+            float low[2], mid[2], high[2];
+            for (int ch = 0; ch < 2; ch++)
+                nh_split_run(&s->split[ch], s->pre[ch][j], &low[ch], &mid[ch], &high[ch]);
+
+            float pk[3];
+            pk[0] = fmaxf(fabsf(low[0]), fabsf(low[1]));
+            pk[1] = fmaxf(fabsf(mid[0]), fabsf(mid[1]));
+            pk[2] = fmaxf(fabsf(high[0]), fabsf(high[1]));
+
+            float g[3];
+            for (int b = 0; b < 3; b++) {
+                float env = nh_env_run(&s->prot_env[b], pk[b]);
+                float lvl = nh_lin_to_db(env);
+                float gr = lvl > s->prot_thr[b] ? s->prot_thr[b] - lvl : 0.f;
+                if (gr < s->prot_gr_db[b]) s->prot_gr_db[b] += (gr - s->prot_gr_db[b]) * 0.25f;
+                else s->prot_gr_db[b] += (gr - s->prot_gr_db[b]) * 0.02f;
+                g[b] = nh_db_to_lin(s->prot_gr_db[b]);
+            }
+            for (int ch = 0; ch < 2; ch++)
+                s->pre[ch][j] = low[ch] * g[0] + mid[ch] * g[1] + high[ch] * g[2];
+        }
+    }
+
+    for (int j = 0; j < n; j++) {
+        float xl = s->pre[0][j], xr = s->pre[1][j];
+        /* lookahead peak limiter, stereo linked */
+        float pk = fmaxf(fabsf(xl), fabsf(xr));
+        float want = pk > LIMIT_CEIL ? LIMIT_CEIL / pk : 1.f;
+        if (want < s->lim_gain) s->lim_gain = want;
+        else s->lim_gain += (want - s->lim_gain) * s->lim_rel;
+
+        s->la[0][s->la_pos] = xl;
+        s->la[1][s->la_pos] = xr;
+        int rd = (s->la_pos + 1) % LOOKAHEAD;
+        float yl = s->la[0][rd], yr = s->la[1][rd];
+        s->la_pos = rd;
+
+        if (lim_on) { yl *= s->lim_gain; yr *= s->lim_gain; }
+        /* clipper, always last */
+        if (yl > 1.f) yl = 1.f; else if (yl < -1.f) yl = -1.f;
+        if (yr > 1.f) yr = 1.f; else if (yr < -1.f) yr = -1.f;
+        s->outb[0][j] = yl;
+        s->outb[1][j] = yr;
+    }
+
+    /* meters */
+    for (int ch = 0; ch < 2; ch++) {
+        float pk = 0.f, sum = 0.f;
+        for (int j = 0; j < n; j++) {
+            float a = fabsf(s->outb[ch][j]);
+            if (a > pk) pk = a;
+            sum += s->outb[ch][j] * s->outb[ch][j];
+        }
+        s->peak[ch] = pk;
+        s->rms[ch] = sqrtf(sum / (float)n);
+    }
+    if (s->ctl && s->ctl->magic == NH_CTL_MAGIC) {
+        s->ctl->meter_peak_l = s->peak[0];
+        s->ctl->meter_peak_r = s->peak[1];
+        s->ctl->meter_rms_l = s->rms[0];
+        s->ctl->meter_rms_r = s->rms[1];
+        s->ctl->meter_gr_db = s->drc_gr_db;
+        s->ctl->meter_prot_db = fminf(fminf(s->prot_gr_db[0], s->prot_gr_db[1]), s->prot_gr_db[2]);
+        s->ctl->alive = 1;
+    }
+    (void)mode;
+}
+
+/* ------------------------------------------------------------ LADSPA glue */
+
+static void *nh_instantiate(const LADSPA_Descriptor *d, unsigned long fs)
+{
+    (void)d;
+    nh_inst_t *s = calloc(1, sizeof(*s));
+    if (!s) return NULL;
+    s->fs = (float)fs;
+    s->hop = HOP;
+    s->ctl_fd = -1;
+
+    nh_ini_init(&s->ini);
+    nh_ini_load(&s->ini, nh_config_path());
+
+    /* protection thresholds: profile table low band plus two defaults */
+    float lo = -6.f;
+    int seen = 0;
+    for (int i = 0; i < 7 && i < 18; i++) {
+        if (nahimic_atten_threshold_db[i] < 0.f) {
+            if (!seen || nahimic_atten_threshold_db[i] > lo) lo = nahimic_atten_threshold_db[i];
+            seen = 1;
+        }
+    }
+    s->prot_thr[0] = nh_ini_get_float(&s->ini, "protect_low_db", lo);
+    s->prot_thr[1] = nh_ini_get_float(&s->ini, "protect_mid_db", -2.f);
+    s->prot_thr[2] = nh_ini_get_float(&s->ini, "protect_high_db", -1.f);
+
+    s->lim_rel = (float)(1.0 - exp(-1.0 / (0.1 * (double)fs)));
+    s->lim_gain = 1.f;
+
+    for (int ch = 0; ch < 2; ch++) {
+        if (nh_conv_init(&s->conv[ch], ch ? nahimic_device_fir_r : nahimic_device_fir_l,
+                         NAHIMIC_FIR_TAPS, HOP) != 0)
+            goto fail;
+        nh_split_init(&s->split[ch], s->fs, 250.f, 4000.f);
+    }
+    nh_env_init(&s->drc_env, nahimic_device.drc_attack_s, nahimic_device.drc_release_s, s->fs);
+    for (int b = 0; b < 3; b++) nh_env_init(&s->prot_env[b], 0.005f, 0.08f, s->fs);
+
+    /* force a full parameter application on the first hop */
+    s->a_bass = s->a_treble = s->a_voice = 1e9f;
+    for (int i = 0; i < NH_MAX_BANDS; i++) s->a_eq[i] = 1e9f;
+    s->a_mode = -1;
+
+    s->in_ramp.current = s->in_ramp.target = 1.f;
+    s->out_ramp.current = s->out_ramp.target = 1.f;
+
+    ctl_open(s);
+    return s;
+
+fail:
+    for (int ch = 0; ch < 2; ch++) nh_conv_free(&s->conv[ch]);
+    free(s);
+    return NULL;
+}
+
+static void nh_connect_port(LADSPA_Handle h, unsigned long port, float *data)
+{
+    nh_inst_t *s = h;
+    switch (port) {
+    case 0: s->in[0] = data; break;
+    case 1: s->in[1] = data; break;
+    case 2: s->out[0] = data; break;
+    case 3: s->out[1] = data; break;
+    default: break;
+    }
+}
+
+static void nh_activate(LADSPA_Handle h)
+{
+    nh_inst_t *s = h;
+    s->fill = 0;
+    s->la_pos = 0;
+    s->lim_gain = 1.f;
+    memset(s->la, 0, sizeof s->la);
+    for (int ch = 0; ch < 2; ch++) {
+        nh_conv_reset(&s->conv[ch]);
+        nh_bq_reset(&s->bass[ch]);
+        nh_bq_reset(&s->treble[ch]);
+        nh_bq_reset(&s->voice[ch]);
+        for (int b = 0; b < NH_MAX_BANDS; b++) nh_bq_reset(&s->eq[b][ch]);
+        nh_split_reset(&s->split[ch]);
+        nh_bq_reset(&s->bass_dyn[ch]);
+    }
+}
+
+static void nh_run(LADSPA_Handle h, unsigned long n)
+{
+    nh_inst_t *s = h;
+    if (!s->out[0] || !s->out[1]) return;
+    /* a null input pointer means the host wants silence on that port */
+    static float zeros[HOP];
+    const float *il = s->in[0] ? s->in[0] : zeros;
+    const float *ir = s->in[1] ? s->in[1] : zeros;
+    const int bypass = s->bypass_flag;
+
+    struct timespec t0, t1;
+    clock_gettime(CLOCK_MONOTONIC, &t0);
+
+    for (unsigned long i = 0; i < n; i++) {
+        if (s->fill == s->hop) {
+            process_hop(s);
+            s->fill = 0;
+            if (++s->hops_since_check >= 64) {
+                /* periodic shared-memory health check */
+                ctl_maybe_reopen(s);
+                s->hops_since_check = 0;
+            }
+        }
+        if (bypass) {
+            s->out[0][i] = il[i];
+            s->out[1][i] = ir[i];
+        } else {
+            s->out[0][i] = s->outb[0][s->fill];
+            s->out[1][i] = s->outb[1][s->fill];
+        }
+        s->inb[0][s->fill] = il[i];
+        s->inb[1][s->fill] = ir[i];
+        s->fill++;
+    }
+
+    clock_gettime(CLOCK_MONOTONIC, &t1);
+    double dt = (double)(t1.tv_sec - t0.tv_sec) + 1e-9 * (double)(t1.tv_nsec - t0.tv_nsec);
+    if (!s->have_win) {
+        s->cpu_win_start = t1;
+        s->have_win = 1;
+        s->cpu_acc = 0.0;
+    }
+    s->cpu_acc += dt;
+    double wall = (double)(t1.tv_sec - s->cpu_win_start.tv_sec) +
+                  1e-9 * (double)(t1.tv_nsec - s->cpu_win_start.tv_nsec);
+    if (wall > 0.25) {
+        if (s->ctl && s->ctl->magic == NH_CTL_MAGIC)
+            s->ctl->cpu_load = (float)(s->cpu_acc / wall);
+        s->cpu_win_start = t1;
+        s->cpu_acc = 0.0;
+    }
+}
+
+static void nh_cleanup(LADSPA_Handle h)
+{
+    nh_inst_t *s = h;
+    if (!s) return;
+    if (s->ctl) s->ctl->alive = 0;
+    ctl_close(s);
+    for (int ch = 0; ch < 2; ch++) nh_conv_free(&s->conv[ch]);
+    nh_ini_free(&s->ini);
+    free(s);
+}
+
+__attribute__((visibility("default")))
+const LADSPA_Descriptor *ladspa_descriptor(unsigned long index)
+{
+    return index == 0 ? &nh_descriptor : NULL;
+}
