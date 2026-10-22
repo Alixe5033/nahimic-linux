@@ -25,13 +25,15 @@
 
 typedef const LADSPA_Descriptor *(*desc_fn)(unsigned long);
 
+static unsigned long g_label;   /* descriptor index, --label */
+
 static LADSPA_Handle load(const char *so, float fs, const LADSPA_Descriptor **desc_out)
 {
     void *h = dlopen(so, RTLD_NOW);
     if (!h) { fprintf(stderr, "dlopen: %s\n", dlerror()); return NULL; }
     desc_fn fn = (desc_fn)dlsym(h, "ladspa_descriptor");
     if (!fn) { fprintf(stderr, "no ladspa_descriptor\n"); return NULL; }
-    const LADSPA_Descriptor *d = fn(0);
+    const LADSPA_Descriptor *d = fn(g_label);
     if (!d) { fprintf(stderr, "descriptor 0 is NULL\n"); return NULL; }
     LADSPA_Handle inst = d->instantiate(d, (unsigned long)fs);
     if (!inst) { fprintf(stderr, "instantiate failed\n"); return NULL; }
@@ -274,6 +276,42 @@ static int noise_test(const char *so, float fs, double seconds)
     return rc;
 }
 
+/* Microphone chain: with the config file enabling it, feed quiet room noise and
+ * then speech-level tone and report what the gate and compressor did. */
+static int mic_test(const char *so, float fs)
+{
+    const LADSPA_Descriptor *d = NULL;
+    LADSPA_Handle tmp = load(so, fs, &d);
+    if (!tmp) return 1;
+    d->cleanup(tmp);
+
+    const long n_quiet = (long)(2.0 * fs), n_loud = (long)(0.5 * fs);
+    rig_t r;
+    rig_init(&r, d, fs, 4096);
+    float *in = malloc((size_t)(n_quiet + n_loud) * sizeof(float));
+    float *ol = malloc((size_t)(n_quiet + n_loud) * sizeof(float));
+    float *orr = malloc((size_t)(n_quiet + n_loud) * sizeof(float));
+    for (long i = 0; i < n_quiet; i++)
+        in[i] = 0.0003f * sinf(2.f * (float)M_PI * 200.f * (float)i / fs);   /* -70 dBFS room */
+    for (long i = 0; i < n_loud; i++)
+        in[n_quiet + i] = 0.2f * sinf(2.f * (float)M_PI * 500.f * (float)i / fs); /* speech level */
+    rig_run(&r, in, in, ol, orr, n_quiet + n_loud);
+
+    float quiet_peak = 0.f, loud_peak = 0.f;
+    for (long i = n_quiet / 2; i < n_quiet; i++) if (fabsf(ol[i]) > quiet_peak) quiet_peak = fabsf(ol[i]);
+    for (long i = n_quiet + n_loud / 2; i < n_quiet + n_loud; i++)
+        if (fabsf(ol[i]) > loud_peak) loud_peak = fabsf(ol[i]);
+
+    float quiet_db = 20.f * log10f(quiet_peak + 1e-12f);
+    printf("mic: quiet residual %.1f dBFS, speech peak %.3f (input 0.200)\n", quiet_db, loud_peak);
+    int ok = quiet_db < -80.f && fabsf(loud_peak - 0.2f) < 0.05f;
+    printf("%s\n", ok ? "PASS: gate closes on room noise and opens on speech"
+                      : "FAIL: gate depth or transparency is wrong");
+    rig_free(&r);
+    free(in); free(ol); free(orr);
+    return ok ? 0 : 1;
+}
+
 static int render(const char *so, float fs, const char *inpath, const char *outpath)
 {
     const LADSPA_Descriptor *d = NULL;
@@ -332,7 +370,7 @@ int main(int argc, char **argv)
     const char *so = "./nahimic_ladspa.so";
     float fs = 48000.f;
     const char *inpath = NULL, *outpath = NULL;
-    int do_probe = 0, do_noise = 0, do_selftest = 0;
+    int do_probe = 0, do_noise = 0, do_selftest = 0, do_mic = 0;
     double seconds = 10.0;
 
     for (int i = 1; i < argc; i++) {
@@ -342,6 +380,8 @@ int main(int argc, char **argv)
         else if (!strcmp(argv[i], "--out") && i + 1 < argc) outpath = argv[++i];
         else if (!strcmp(argv[i], "--probe")) do_probe = 1;
         else if (!strcmp(argv[i], "--selftest")) do_selftest = 1;
+        else if (!strcmp(argv[i], "--mic")) do_mic = 1;
+        else if (!strcmp(argv[i], "--label") && i + 1 < argc) g_label = strtoul(argv[++i], NULL, 10);
         else if (!strcmp(argv[i], "--device")) {
             char hwid[64] = "";
             const nh_profile_t *p = nh_device_select(hwid, sizeof hwid);
@@ -358,6 +398,7 @@ int main(int argc, char **argv)
         }
     }
 
+    if (do_mic) return mic_test(so, fs);
     if (do_selftest) return selftest(so, fs);
     if (do_probe) return probe(so, fs);
     if (do_noise) return noise_test(so, fs, seconds);

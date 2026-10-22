@@ -11,8 +11,8 @@
 
 int main(void)
 {
-    int fd = open(NH_CTL_PATH, O_RDONLY);
-    if (fd < 0) { perror(NH_CTL_PATH); return 1; }
+    int fd = open(nh_ctl_path(), O_RDONLY);
+    if (fd < 0) { perror(nh_ctl_path()); return 1; }
     struct stat st;
     if (fstat(fd, &st) != 0 || (size_t)st.st_size < sizeof(nh_ctl_t)) {
         fprintf(stderr, "control block too small\n");

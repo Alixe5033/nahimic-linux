@@ -10,10 +10,18 @@
 
 #include <stdint.h>
 #include <stddef.h>
+#include <stdlib.h>
 #include <string.h>
 
 #define NH_CTL_MAGIC 0x4E484D31u  /* "NHM1" */
 #define NH_CTL_PATH "/dev/shm/nahimic-linux-ctl"
+
+/* Overridable so tests and debugging sessions do not fight the live instance. */
+static inline const char *nh_ctl_path(void)
+{
+    const char *p = getenv("NAHIMIC_CTL_PATH");
+    return (p && *p) ? p : NH_CTL_PATH;
+}
 #define NH_MAX_MODES 4
 #define NH_MAX_BANDS 10
 #define NH_MAX_PRESETS 32
@@ -102,6 +110,78 @@ static inline void nh_ctl_unlock(nh_ctl_t *c)
 {
     __sync_synchronize();
     c->seq++;
+}
+
+/* ---------------------------------------------------------------- capture */
+/* The microphone chain uses its own block so the render side stays untouched
+ * and a mic filter can be loaded without a render filter or vice versa. */
+#define NH_MIC_CTL_PATH "/dev/shm/nahimic-linux-mic"
+
+static inline const char *nh_mic_ctl_path(void)
+{
+    const char *p = getenv("NAHIMIC_MIC_CTL_PATH");
+    return (p && *p) ? p : NH_MIC_CTL_PATH;
+}
+#define NH_MIC_MAGIC 0x4E484D32u  /* "NHM2" */
+#define NH_MIC_BANDS 10
+
+enum {
+    NH_MIC_GATE = 0,
+    NH_MIC_EQ,
+    NH_MIC_COMP,
+    NH_MIC_MUTE,
+    NH_MIC_SW_COUNT
+};
+
+typedef struct {
+    uint32_t magic, version;
+
+    /* written by the TUI */
+    volatile int32_t seq;
+    int32_t enabled;                 /* whole mic chain, off by default */
+    int32_t sw[NH_MIC_SW_COUNT];
+    int32_t gate_auto;
+    float gate_thr_db;
+    float gate_offset_db;
+    float gate_depth_db;
+    float gate_atk_s, gate_rel_s;
+    float eq_gain[NH_MIC_BANDS];
+    float comp_thr_db, comp_ref_db, comp_rate, comp_pre_db;
+    float in_gain_db, out_gain_db;
+
+    /* written by the plugin */
+    volatile int32_t alive;
+    volatile int32_t tui_attached;
+    volatile float meter_peak_l, meter_peak_r;
+    volatile float meter_gate_db;      /* current gate attenuation */
+    volatile float meter_comp_gr_db;   /* current compressor reduction */
+    volatile float floor_db;
+    volatile int32_t floor_estimating;
+    volatile float cpu_load;
+    volatile float sample_rate;
+    char device[NH_NAME_LEN];
+} nh_mic_ctl_t;
+
+static inline void nh_mic_ctl_defaults(nh_mic_ctl_t *c)
+{
+    memset(c, 0, sizeof(*c));
+    c->magic = NH_MIC_MAGIC;
+    c->version = 1;
+    c->enabled = 0;                  /* the user asked for off by default */
+    c->sw[NH_MIC_GATE] = 1;
+    c->sw[NH_MIC_EQ] = 1;
+    c->sw[NH_MIC_COMP] = 1;
+    c->sw[NH_MIC_MUTE] = 0;
+    c->gate_auto = 1;
+    c->gate_thr_db = -45.f;
+    c->gate_offset_db = 10.f;
+    c->gate_depth_db = 24.f;
+    c->gate_atk_s = 0.005f;
+    c->gate_rel_s = 0.15f;
+    c->comp_thr_db = -36.f;
+    c->comp_ref_db = -12.f;
+    c->comp_rate = 0.5f;
+    c->comp_pre_db = 0.f;
 }
 
 #endif

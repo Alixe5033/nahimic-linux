@@ -51,6 +51,26 @@ if ! XDG_CONFIG_HOME="$CFG" ./offline-test --so ./nahimic_ladspa.so --noise 10; 
 fi
 
 echo
+echo "== test 2b: microphone chain (gate depth and transparency) =="
+MICCFG="$(mktemp -d)"
+mkdir -p "$MICCFG/nahimic-linux"
+cat > "$MICCFG/nahimic-linux/config.ini" <<'EOF'
+mic_enabled = 1
+mic_gate = 1
+mic_eq = 0
+mic_comp = 0
+mic_mute = 0
+mic_gate_auto = 0
+mic_gate_thr_db = -45
+mic_gate_depth_db = 24
+mic_gate_attack_s = 0.005
+mic_gate_release_s = 0.15
+EOF
+NAHIMIC_MIC_CTL_PATH="$MICCFG/mic.shm" XDG_CONFIG_HOME="$MICCFG" \
+    ./offline-test --so ./nahimic_capture.so --mic || fail=1
+rm -rf "$MICCFG"
+
+echo
 echo "== test 3: PipeWire configuration sanity =="
 if grep -q "nahimic_apo4_chain" data/50-nahimic.conf && grep -q "@PLUGIN@" data/50-nahimic.conf; then
     echo "PASS: filter-chain fragment references the LADSPA label and the plugin path placeholder"

@@ -186,10 +186,10 @@ static void ctl_close(nh_inst_t *s)
 static void ctl_open(nh_inst_t *s)
 {
     ctl_close(s);
-    int fd = open(NH_CTL_PATH, O_RDWR);
+    int fd = open(nh_ctl_path(), O_RDWR);
     int created = 0;
     if (fd < 0) {
-        fd = open(NH_CTL_PATH, O_RDWR | O_CREAT, 0666);
+        fd = open(nh_ctl_path(), O_RDWR | O_CREAT, 0666);
         created = 1;
     }
     if (fd < 0) return;
@@ -230,7 +230,7 @@ static void ctl_open(nh_inst_t *s)
 static void ctl_maybe_reopen(nh_inst_t *s)
 {
     struct stat st;
-    if (stat(NH_CTL_PATH, &st) != 0) {
+    if (stat(nh_ctl_path(), &st) != 0) {
         if (s->ctl) ctl_close(s);
         return;
     }
@@ -625,7 +625,7 @@ static void nh_run(LADSPA_Handle h, unsigned long n)
                   1e-9 * (double)(t1.tv_nsec - s->cpu_win_start.tv_nsec);
     if (wall > 0.25) {
         if (s->ctl && s->ctl->magic == NH_CTL_MAGIC)
-            s->ctl->cpu_load = (float)(s->cpu_acc / wall);
+            s->ctl->cpu_load = (float)(s->cpu_acc / wall > 1.0 ? 1.0 : s->cpu_acc / wall);
         s->cpu_win_start = t1;
         s->cpu_acc = 0.0;
     }

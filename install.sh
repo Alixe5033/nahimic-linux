@@ -9,7 +9,7 @@ CONFDIR="${XDG_CONFIG_HOME:-$HOME/.config}/pipewire/pipewire.conf.d"
 HERE="$(cd "$(dirname "$0")" && pwd)"
 
 if [ "$1" = "--uninstall" ]; then
-    rm -f "$CONFDIR/50-nahimic.conf"
+    rm -f "$CONFDIR/50-nahimic.conf" "$CONFDIR/51-nahimic-mic.conf"
     rm -rf "$LIBDIR"
     rm -f "$BINDIR/nahimic-tui" "$BINDIR/ctl-dump"
     echo "removed the filter configuration and binaries."
@@ -31,11 +31,13 @@ fi
 echo "==> installing plugin to $LIBDIR"
 mkdir -p "$LIBDIR" "$BINDIR" "$CONFDIR"
 install -m 0755 "$HERE/nahimic_ladspa.so" "$LIBDIR/nahimic_ladspa.so"
+install -m 0755 "$HERE/nahimic_capture.so" "$LIBDIR/nahimic_capture.so"
 install -m 0755 "$HERE/nahimic-tui" "$BINDIR/nahimic-tui"
 install -m 0755 "$HERE/ctl-dump" "$BINDIR/ctl-dump"
 
 echo "==> writing $CONFDIR/50-nahimic.conf"
 sed "s|@PLUGIN@|$LIBDIR/nahimic_ladspa.so|" "$HERE/data/50-nahimic.conf" > "$CONFDIR/50-nahimic.conf"
+sed "s|@MIC_PLUGIN@|$LIBDIR/nahimic_capture.so|" "$HERE/data/51-nahimic-mic.conf" > "$CONFDIR/51-nahimic-mic.conf"
 
 cat <<EOF
 

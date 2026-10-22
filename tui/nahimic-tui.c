@@ -74,9 +74,33 @@ static const char *row_label[ROW_COUNT] = {
     "Input gain", "Output gain", "Mute"
 };
 
+#define TUI_PAGE_RENDER 0
+#define TUI_PAGE_MIC 1
+
+enum {
+    MROW_ENABLE = 0,
+    MROW_GATE,
+    MROW_GATE_AUTO,
+    MROW_THR,
+    MROW_DEPTH,
+    MROW_EQ,
+    MROW_COMP,
+    MROW_MUTE,
+    MROW_COUNT
+};
+
+static const char *mic_row_label[MROW_COUNT] = {
+    "Microphone chain", "Noise gate", "Gate threshold", "Threshold (dB)",
+    "Gate depth (dB)", "Capture EQ", "Compressor", "Mute"
+};
+
 typedef struct {
     nh_ctl_t *ctl;
     int fd;
+    nh_mic_ctl_t *mic;
+    int mic_fd;
+    int page;
+    int mrow;
     int row;
     nh_ini_t ini;
     const char *cfg_path;
@@ -99,7 +123,7 @@ static void set_status(app_t *a, const char *fmt, ...)
 
 static int ctl_attach(app_t *a)
 {
-    int fd = open(NH_CTL_PATH, O_RDWR | O_CREAT, 0666);
+    int fd = open(nh_ctl_path(), O_RDWR | O_CREAT, 0666);
     if (fd < 0) return -1;
     struct stat st;
     if (fstat(fd, &st) != 0) { close(fd); return -1; }
@@ -134,6 +158,24 @@ static int ctl_attach(app_t *a)
         }
     }
     a->ctl->tui_attached = 1;
+    return 0;
+}
+
+static int mic_attach(app_t *a)
+{
+    int fd = open(nh_mic_ctl_path(), O_RDWR | O_CREAT, 0666);
+    if (fd < 0) return -1;
+    struct stat st;
+    if (fstat(fd, &st) != 0) { close(fd); return -1; }
+    if ((size_t)st.st_size < sizeof(nh_mic_ctl_t)) {
+        if (ftruncate(fd, (off_t)sizeof(nh_mic_ctl_t)) != 0) { close(fd); return -1; }
+    }
+    void *p = mmap(NULL, sizeof(nh_mic_ctl_t), PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    if (p == MAP_FAILED) { close(fd); return -1; }
+    a->mic = p;
+    a->mic_fd = fd;
+    if (a->mic->magic != NH_MIC_MAGIC) nh_mic_ctl_defaults(a->mic);
+    a->mic->tui_attached = 1;
     return 0;
 }
 
@@ -219,11 +261,14 @@ static void draw(app_t *a)
 
     o += snprintf(buf + o, sizeof buf - o, "\033[H");
     o += snprintf(buf + o, sizeof buf - o,
-                  "\033[1m Nahimic Linux\033[0m   %s   CPU %4.1f%%   %s\n",
-                  c->device, c->cpu_load * 100.f, c->alive ? "plugin: active" : "plugin: not connected");
+                  "\033[1m Nahimic Linux\033[0m   %s   CPU %4.1f%%   %s   [%s]\n",
+                  c->device, c->cpu_load * 100.f,
+                  c->alive ? "plugin: active" : "plugin: not connected",
+                  a->page == TUI_PAGE_MIC ? "mic" : "render");
     o += snprintf(buf + o, sizeof buf - o, "\033[2m%s\033[0m\n\n",
                   "reimplements the APO4 device chain: FIR + EQ + DRC + protection + limiter");
 
+    if (a->page == TUI_PAGE_RENDER) {
     o += snprintf(buf + o, sizeof buf - o, " Mode   ");
     for (int m = 0; m < c->num_modes && m < NH_MAX_MODES; m++) {
         if (m == c->mode)
@@ -286,6 +331,41 @@ static void draw(app_t *a)
                   c->meter_peak_r > 1e-6f ? 20.f * log10f(c->meter_peak_r) : -60.f);
     o += snprintf(buf + o, sizeof buf - o, " gain reduction %6.1f dB    protection %6.1f dB    sink volume %3.0f%%\n",
                   c->meter_gr_db, c->meter_prot_db, a->sink_volume * 100.f);
+    }
+
+    if (a->page == TUI_PAGE_MIC && a->mic) {
+        nh_mic_ctl_t *mc = a->mic;
+        o += snprintf(buf + o, sizeof buf - o, "\n\033[1m Microphone\033[0m\n");
+        for (int r = 0; r < MROW_COUNT; r++) {
+            const char *sel = (r == a->mrow) ? "\033[7m" : "";
+            const char *selend = (r == a->mrow) ? "\033[0m" : "";
+            char value[64] = "";
+            switch (r) {
+            case MROW_ENABLE: snprintf(value, sizeof value, "%s", mc->enabled ? "ON" : "off"); break;
+            case MROW_GATE: snprintf(value, sizeof value, "%s", mc->sw[NH_MIC_GATE] ? "on" : "off"); break;
+            case MROW_GATE_AUTO:
+                if (mc->gate_auto && mc->floor_db < -1.f)
+                    snprintf(value, sizeof value, "automatic (floor %.0f dB)", mc->floor_db);
+                else
+                    snprintf(value, sizeof value, "%s%s", mc->gate_auto ? "automatic" : "manual",
+                             mc->alive ? "" : " (plugin not loaded)");
+                break;
+            case MROW_THR: snprintf(value, sizeof value, "%+.1f dB", mc->gate_thr_db); break;
+            case MROW_DEPTH: snprintf(value, sizeof value, "%.1f dB", mc->gate_depth_db); break;
+            case MROW_EQ: snprintf(value, sizeof value, "%s", mc->sw[NH_MIC_EQ] ? "on" : "off"); break;
+            case MROW_COMP: snprintf(value, sizeof value, "%s", mc->sw[NH_MIC_COMP] ? "on" : "off"); break;
+            case MROW_MUTE: snprintf(value, sizeof value, "%s", mc->sw[NH_MIC_MUTE] ? "MUTED" : "live"); break;
+            }
+            o += snprintf(buf + o, sizeof buf - o, " %s %-22s %s%s\n", sel, mic_row_label[r], value, selend);
+        }
+        char mb[32];
+        bar(mb, sizeof mb, fmaxf(mc->meter_peak_l, mc->meter_peak_r));
+        o += snprintf(buf + o, sizeof buf - o,
+                      "\n in [%s] %.1f dB   gate %+.1f dB   cpu %.1f%%%s\n",
+                      mb, mc->meter_peak_l > 1e-6f ? 20.f * log10f(mc->meter_peak_l) : -60.f,
+                      mc->meter_gate_db, mc->cpu_load * 100.f,
+                      mc->floor_estimating ? "   estimating floor..." : "");
+    }
 
     if (time(NULL) < a->status_until)
         o += snprintf(buf + o, sizeof buf - o, "\n \033[7m %s \033[0m\n", a->status);
@@ -293,8 +373,11 @@ static void draw(app_t *a)
         o += snprintf(buf + o, sizeof buf - o, "\n\n");
 
     o += snprintf(buf + o, sizeof buf - o,
-                  "\033[2m 1-4 mode   up/down select   space toggle   left/right adjust   "
-                  "p preset   m mute   s save   q quit\033[0m\n");
+                  a->page == TUI_PAGE_MIC
+                  ? "\033[2m tab: render page   up/down select   space toggle   left/right adjust   "
+                    "s save   q quit\033[0m\n"
+                  : "\033[2m 1-4 mode   up/down select   space toggle   left/right adjust   "
+                    "p preset   m mute   tab: microphone   s save   q quit\033[0m\n");
     fputs(buf, stdout);
     fflush(stdout);
 }
@@ -330,6 +413,41 @@ static void preset_for_mode(app_t *a)
         c->preset_mode[c->eq_preset] == c->mode)
         return;
     c->eq_preset = NH_PRESET_CUSTOM;
+}
+
+static void mic_toggle(app_t *a)
+{
+    nh_mic_ctl_t *m = a->mic;
+    if (!m) return;
+    switch (a->mrow) {
+    case MROW_ENABLE: m->enabled ^= 1; set_status(a, "microphone chain %s", m->enabled ? "on" : "off"); break;
+    case MROW_GATE: m->sw[NH_MIC_GATE] ^= 1; set_status(a, "gate %s", m->sw[NH_MIC_GATE] ? "on" : "off"); break;
+    case MROW_GATE_AUTO: m->gate_auto ^= 1; set_status(a, "gate threshold %s", m->gate_auto ? "automatic" : "manual"); break;
+    case MROW_EQ: m->sw[NH_MIC_EQ] ^= 1; set_status(a, "capture EQ %s", m->sw[NH_MIC_EQ] ? "on" : "off"); break;
+    case MROW_COMP: m->sw[NH_MIC_COMP] ^= 1; set_status(a, "compressor %s", m->sw[NH_MIC_COMP] ? "on" : "off"); break;
+    case MROW_MUTE: m->sw[NH_MIC_MUTE] ^= 1; set_status(a, "%s", m->sw[NH_MIC_MUTE] ? "microphone muted" : "microphone live"); break;
+    default: break;
+    }
+}
+
+static void mic_adjust(app_t *a, int dir)
+{
+    nh_mic_ctl_t *m = a->mic;
+    if (!m) return;
+    switch (a->mrow) {
+    case MROW_THR:
+        m->gate_thr_db = fmaxf(-80.f, fminf(-10.f, m->gate_thr_db + dir * 1.5f));
+        m->gate_auto = 0;
+        set_status(a, "gate threshold %.1f dB (manual)", m->gate_thr_db);
+        break;
+    case MROW_DEPTH:
+        m->gate_depth_db = fmaxf(0.f, fminf(60.f, m->gate_depth_db + dir * 2.f));
+        set_status(a, "gate depth %.1f dB", m->gate_depth_db);
+        break;
+    default:
+        mic_toggle(a);
+        break;
+    }
 }
 
 static void adjust(app_t *a, int dir)
@@ -437,6 +555,7 @@ int main(int argc, char **argv)
         fprintf(stderr, "cannot attach to %s: %s\n", NH_CTL_PATH, strerror(errno));
         return 1;
     }
+    mic_attach(&a);
     load_ini_into_ctl(&a);
     a.ctl->volume = a.sink_volume;
 
@@ -459,11 +578,22 @@ int main(int argc, char **argv)
         if (k < 0) break;
         switch (k) {
         case 'q': g_quit = 1; break;
-        case 'j': a.row = (a.row + 1) % ROW_COUNT; break;
-        case 'k': a.row = (a.row + ROW_COUNT - 1) % ROW_COUNT; break;
-        case 'h': adjust(&a, -1); break;
-        case 'l': adjust(&a, +1); break;
-        case ' ': case '\r': case '\n': toggle(&a); break;
+        case '\t':
+            a.page = a.page == TUI_PAGE_RENDER ? TUI_PAGE_MIC : TUI_PAGE_RENDER;
+            break;
+        case 'j':
+            if (a.page == TUI_PAGE_MIC) a.mrow = (a.mrow + 1) % MROW_COUNT;
+            else a.row = (a.row + 1) % ROW_COUNT;
+            break;
+        case 'k':
+            if (a.page == TUI_PAGE_MIC) a.mrow = (a.mrow + MROW_COUNT - 1) % MROW_COUNT;
+            else a.row = (a.row + ROW_COUNT - 1) % ROW_COUNT;
+            break;
+        case 'h': if (a.page == TUI_PAGE_MIC) mic_adjust(&a, -1); else adjust(&a, -1); break;
+        case 'l': if (a.page == TUI_PAGE_MIC) mic_adjust(&a, +1); else adjust(&a, +1); break;
+        case ' ': case '\r': case '\n':
+            if (a.page == TUI_PAGE_MIC) mic_toggle(&a); else toggle(&a);
+            break;
         case 'm': a.ctl->sw[NH_SW_MUTE] ^= 1;
                   set_status(&a, "%s", a.ctl->sw[NH_SW_MUTE] ? "muted" : "unmuted"); break;
         case 'p': cycle_preset(&a, +1); break;
@@ -486,6 +616,11 @@ int main(int argc, char **argv)
     }
 
     a.ctl->tui_attached = 0;
+    if (a.mic) {
+        a.mic->tui_attached = 0;
+        munmap(a.mic, sizeof(nh_mic_ctl_t));
+        close(a.mic_fd);
+    }
     term_restore();
     munmap(a.ctl, sizeof(nh_ctl_t));
     close(a.fd);
