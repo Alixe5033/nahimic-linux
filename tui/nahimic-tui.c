@@ -80,6 +80,7 @@ static const char *row_label[ROW_COUNT] = {
 
 enum {
     MROW_ENABLE = 0,
+    MROW_NR,
     MROW_GATE,
     MROW_GATE_AUTO,
     MROW_THR,
@@ -91,7 +92,7 @@ enum {
 };
 
 static const char *mic_row_label[MROW_COUNT] = {
-    "Microphone chain", "Noise gate", "Gate threshold", "Threshold (dB)",
+    "Microphone chain", "Noise reduction", "Noise gate", "Gate threshold", "Threshold (dB)",
     "Gate depth (dB)", "Capture EQ", "Compressor", "Mute"
 };
 
@@ -352,6 +353,12 @@ static void draw(app_t *a)
             char value[64] = "";
             switch (r) {
             case MROW_ENABLE: snprintf(value, sizeof value, "%s", mc->enabled ? "ON" : "off"); break;
+            case MROW_NR:
+                snprintf(value, sizeof value, "%s  x%.1f, floor %.0f dB, now %.1f dB",
+                         mc->sw[NH_MIC_NR] ? "on" : "off", mc->nr_over,
+                         20.f * log10f(mc->nr_floor > 0.f ? mc->nr_floor : 0.0316f),
+                         mc->meter_nr_db);
+                break;
             case MROW_GATE: snprintf(value, sizeof value, "%s", mc->sw[NH_MIC_GATE] ? "on" : "off"); break;
             case MROW_GATE_AUTO:
                 if (mc->gate_auto && mc->floor_db < -1.f)
@@ -436,6 +443,7 @@ static void mic_toggle(app_t *a)
     if (!m) return;
     switch (a->mrow) {
     case MROW_ENABLE: m->enabled ^= 1; set_status(a, "microphone chain %s", m->enabled ? "on" : "off"); break;
+    case MROW_NR: m->sw[NH_MIC_NR] ^= 1; set_status(a, "noise reduction %s", m->sw[NH_MIC_NR] ? "on" : "off"); break;
     case MROW_GATE: m->sw[NH_MIC_GATE] ^= 1; set_status(a, "gate %s", m->sw[NH_MIC_GATE] ? "on" : "off"); break;
     case MROW_GATE_AUTO: m->gate_auto ^= 1; set_status(a, "gate threshold %s", m->gate_auto ? "automatic" : "manual"); break;
     case MROW_EQ: m->sw[NH_MIC_EQ] ^= 1; set_status(a, "capture EQ %s", m->sw[NH_MIC_EQ] ? "on" : "off"); break;
@@ -450,6 +458,10 @@ static void mic_adjust(app_t *a, int dir)
     nh_mic_ctl_t *m = a->mic;
     if (!m) return;
     switch (a->mrow) {
+    case MROW_NR:
+        m->nr_over = fmaxf(1.0f, fminf(3.0f, m->nr_over + dir * 0.1f));
+        set_status(a, "noise reduction strength x%.1f", m->nr_over);
+        break;
     case MROW_THR:
         m->gate_thr_db = fmaxf(-80.f, fminf(-10.f, m->gate_thr_db + dir * 1.5f));
         m->gate_auto = 0;

@@ -44,7 +44,8 @@ typedef struct mic_inst mic_inst_t;
 
 typedef struct {
     float in_gain_db, out_gain_db;
-    int enabled, gate_on, eq_on, comp_on, mute;
+    int enabled, nr_on, gate_on, eq_on, comp_on, mute;
+    float nr_over, nr_floor;
     float gate_thr_db, gate_offset_db, gate_depth_db, gate_atk_s, gate_rel_s;
     int gate_auto;
     float eq_db[NH_MIC_BANDS];
@@ -61,6 +62,11 @@ struct mic_inst {
     ino_t ctl_ino;
     nh_ini_t ini;
 
+    nh_nr_t nr;
+    int nr_ready;
+    float a_nr_over, a_nr_floor;
+    float inb[2][MIC_HOP], outb[2][MIC_HOP];
+    int fill;
     nh_gate_t gate;
     nh_bq_t eq[NH_MIC_BANDS][2];
     nh_mbcomp_t comp;
@@ -129,6 +135,9 @@ static void mic_read_params(mic_inst_t *s, mic_params_t *p)
     memset(p, 0, sizeof(*p));
     if (s->ctl && s->ctl->magic == NH_MIC_MAGIC && s->ctl->tui_attached) {
         p->enabled = s->ctl->enabled;
+        p->nr_on = s->ctl->sw[NH_MIC_NR];
+        p->nr_over = s->ctl->nr_over;
+        p->nr_floor = s->ctl->nr_floor;
         p->gate_on = s->ctl->sw[NH_MIC_GATE];
         p->eq_on = s->ctl->sw[NH_MIC_EQ];
         p->comp_on = s->ctl->sw[NH_MIC_COMP];
@@ -150,6 +159,9 @@ static void mic_read_params(mic_inst_t *s, mic_params_t *p)
     }
     /* config file fallback: everything off unless the file says otherwise */
     p->enabled = nh_ini_get_int(&s->ini, "mic_enabled", 0);
+    p->nr_on = nh_ini_get_int(&s->ini, "mic_nr", 1);
+    p->nr_over = nh_ini_get_float(&s->ini, "mic_nr_over", 1.5f);
+    p->nr_floor = nh_ini_get_float(&s->ini, "mic_nr_floor", 0.0316f);
     p->gate_on = nh_ini_get_int(&s->ini, "mic_gate", 1);
     p->eq_on = nh_ini_get_int(&s->ini, "mic_eq", 1);
     p->comp_on = nh_ini_get_int(&s->ini, "mic_comp", 1);
@@ -190,6 +202,16 @@ static void mic_apply(mic_inst_t *s, const mic_params_t *p)
         }
     }
 
+    if (p->nr_over != s->a_nr_over || p->nr_floor != s->a_nr_floor) {
+        nh_nr_cfg_t nc = { .floor_gain = p->nr_floor > 0.f ? p->nr_floor : 0.0316f,
+                           .over_factor = p->nr_over, .wonder_wall = 1.f,
+                           .comp_gain_db = 0.f, .stat_period_s = 0.3f,
+                           .pow_avg_s = 0.3f, .snr_avg_s = 0.5f };
+        if (nh_nr_init(&s->nr, s->fs, &nc) == 0) s->nr_ready = 1;
+        s->a_nr_over = p->nr_over;
+        s->a_nr_floor = p->nr_floor;
+    }
+
     nh_gate_cfg_t gc = { .manual_thr_db = p->gate_thr_db, .offset_db = p->gate_offset_db,
                          .depth_db = p->gate_depth_db, .atk_s = p->gate_atk_s,
                          .rel_s = p->gate_rel_s, .auto_thr = p->gate_auto };
@@ -216,39 +238,47 @@ static void mic_apply(mic_inst_t *s, const mic_params_t *p)
     }
 }
 
-static void mic_process(mic_inst_t *s, float *l, float *r)
+/* One hop: noise reduction works on the block, the rest stays per sample. */
+static void mic_process_hop(mic_inst_t *s)
 {
+    const int n = MIC_HOP;
     mic_params_t p;
     mic_read_params(s, &p);
-    mic_apply(s, &p);
 
     if (!p.enabled) {
-        /* chain off: pass through, but keep the meters alive */
-        s->peak[0] = fabsf(*l);
-        s->peak[1] = fabsf(*r);
+        for (int i = 0; i < n; i++) {
+            s->outb[0][i] = s->inb[0][i];
+            s->outb[1][i] = s->inb[1][i];
+        }
         return;
     }
 
+    mic_apply(s, &p);
+
+    if (p.nr_on && s->nr_ready) nh_nr_run(&s->nr, s->inb[0], s->inb[1]);
+
     float gl = nh_db_to_lin(p.in_gain_db) * (p.mute ? 0.f : 1.f);
-    float xl = *l * gl, xr = *r * gl;
-
-    if (p.gate_on) nh_gate_run(&s->gate, &xl, &xr, s->fs);
-
-    if (p.eq_on) {
-        for (int b = 0; b < NH_MIC_BANDS; b++) {
-            xl = nh_bq_run(&s->eq[b][0], xl);
-            xr = nh_bq_run(&s->eq[b][1], xr);
-        }
-    }
-
-    if (p.comp_on) nh_mbcomp_run(&s->comp, &xl, &xr);
-
     float go = nh_db_to_lin(p.out_gain_db);
-    *l = xl * go;
-    *r = xr * go;
-
-    s->peak[0] = fabsf(*l);
-    s->peak[1] = fabsf(*r);
+    float gpeak = 0.f;
+    for (int i = 0; i < n; i++) {
+        float xl = s->inb[0][i] * gl, xr = s->inb[1][i] * gl;
+        if (p.gate_on) nh_gate_run(&s->gate, &xl, &xr, s->fs);
+        if (p.eq_on) {
+            for (int b = 0; b < NH_MIC_BANDS; b++) {
+                xl = nh_bq_run(&s->eq[b][0], xl);
+                xr = nh_bq_run(&s->eq[b][1], xr);
+            }
+        }
+        if (p.comp_on) nh_mbcomp_run(&s->comp, &xl, &xr);
+        xl *= go;
+        xr *= go;
+        s->outb[0][i] = xl;
+        s->outb[1][i] = xr;
+        float a = fabsf(xl) > fabsf(xr) ? fabsf(xl) : fabsf(xr);
+        if (a > gpeak) gpeak = a;
+    }
+    s->peak[0] = gpeak;
+    s->peak[1] = gpeak;
 }
 
 /* ----------------------------------------------------------------- LADSPA */
@@ -256,7 +286,53 @@ static void mic_process(mic_inst_t *s, float *l, float *r)
 static LADSPA_Handle mic_instantiate(const LADSPA_Descriptor *d, unsigned long fs);
 static void mic_connect_port(LADSPA_Handle h, unsigned long port, float *data);
 static void mic_activate(LADSPA_Handle h);
-static void mic_run(LADSPA_Handle h, unsigned long n);
+static void mic_run(LADSPA_Handle h, unsigned long n)
+{
+    mic_inst_t *s = h;
+    if (!s->out[0] || !s->out[1]) return;
+    static float zeros[MIC_HOP];
+    const float *il = s->in[0] ? s->in[0] : zeros;
+    const float *ir = s->in[1] ? s->in[1] : zeros;
+
+    struct timespec t0, t1;
+    clock_gettime(CLOCK_MONOTONIC, &t0);
+    for (unsigned long i = 0; i < n; i++) {
+        if (s->fill == MIC_HOP) {
+            mic_process_hop(s);
+            s->fill = 0;
+        }
+        s->out[0][i] = s->outb[0][s->fill];
+        s->out[1][i] = s->outb[1][s->fill];
+        s->inb[0][s->fill] = il[i];
+        s->inb[1][s->fill] = ir[i];
+        s->fill++;
+    }
+    clock_gettime(CLOCK_MONOTONIC, &t1);
+
+    if (s->ctl && s->ctl->magic == NH_MIC_MAGIC) {
+        s->ctl->meter_peak_l = s->peak[0];
+        s->ctl->meter_peak_r = s->peak[1];
+        s->ctl->meter_gate_db = s->gate.gain_db;
+        s->ctl->meter_nr_db = s->nr_ready ? s->nr.nr_db : 0.f;
+        s->ctl->floor_db = s->gate.floor_db;
+        s->ctl->floor_estimating = s->gate.cfg.auto_thr && s->gate.floor_db < -80.f;
+        s->ctl->sample_rate = s->fs;
+        s->ctl->alive = 1;
+
+        double dt = (double)(t1.tv_sec - t0.tv_sec) + 1e-9 * (double)(t1.tv_nsec - t0.tv_nsec);
+        if (!s->have_win) { s->cpu_win_start = t1; s->have_win = 1; s->cpu_acc = 0.0; }
+        s->cpu_acc += dt;
+        double wall = (double)(t1.tv_sec - s->cpu_win_start.tv_sec) +
+                      1e-9 * (double)(t1.tv_nsec - s->cpu_win_start.tv_nsec);
+        if (wall > 0.25) {
+            s->ctl->cpu_load = (float)(s->cpu_acc / wall > 1.0 ? 1.0 : s->cpu_acc / wall);
+            s->cpu_win_start = t1;
+            s->cpu_acc = 0.0;
+        }
+    }
+    mic_ctl_maybe_reopen(s);
+}
+
 static void mic_cleanup(LADSPA_Handle h);
 
 static const LADSPA_Descriptor mic_descriptor = {
@@ -275,6 +351,13 @@ static LADSPA_Handle mic_instantiate(const LADSPA_Descriptor *d, unsigned long f
     s->ctl_fd = -1;
     nh_ini_init(&s->ini);
     nh_ini_load(&s->ini, nh_config_path());
+
+    nh_nr_cfg_t nc = { .floor_gain = 0.0316f, .over_factor = 1.5f, .wonder_wall = 1.f,
+                       .comp_gain_db = 0.f, .stat_period_s = 0.3f, .pow_avg_s = 0.3f,
+                       .snr_avg_s = 0.5f };
+    if (nh_nr_init(&s->nr, s->fs, &nc) == 0) s->nr_ready = 1;
+    s->a_nr_over = 1.5f;
+    s->a_nr_floor = 0.0316f;
 
     nh_gate_cfg_t gc = { .manual_thr_db = -45.f, .offset_db = 10.f, .depth_db = 24.f,
                          .atk_s = 0.005f, .rel_s = 0.15f, .auto_thr = 1 };
@@ -316,48 +399,11 @@ static void mic_activate(LADSPA_Handle h)
     mic_inst_t *s = h;
     nh_gate_reset(&s->gate);
     nh_mbcomp_reset(&s->comp);
+    if (s->nr_ready) nh_nr_reset(&s->nr);
+    s->fill = 0;
+    memset(s->inb, 0, sizeof s->inb);
+    memset(s->outb, 0, sizeof s->outb);
     for (int b = 0; b < NH_MIC_BANDS; b++) { nh_bq_reset(&s->eq[b][0]); nh_bq_reset(&s->eq[b][1]); }
-}
-
-static void mic_run(LADSPA_Handle h, unsigned long n)
-{
-    mic_inst_t *s = h;
-    if (!s->out[0] || !s->out[1]) return;
-    static float zeros[MIC_HOP];
-    const float *il = s->in[0] ? s->in[0] : zeros;
-    const float *ir = s->in[1] ? s->in[1] : zeros;
-
-    struct timespec t0, t1;
-    clock_gettime(CLOCK_MONOTONIC, &t0);
-    for (unsigned long i = 0; i < n; i++) {
-        float l = il[i], r = ir[i];
-        mic_process(s, &l, &r);
-        s->out[0][i] = l;
-        s->out[1][i] = r;
-    }
-    clock_gettime(CLOCK_MONOTONIC, &t1);
-
-    if (s->ctl && s->ctl->magic == NH_MIC_MAGIC) {
-        s->ctl->meter_peak_l = s->peak[0];
-        s->ctl->meter_peak_r = s->peak[1];
-        s->ctl->meter_gate_db = s->gate.gain_db;
-        s->ctl->floor_db = s->gate.floor_db;
-        s->ctl->floor_estimating = s->gate.cfg.auto_thr && s->gate.floor_db < -80.f;
-        s->ctl->sample_rate = s->fs;
-        s->ctl->alive = 1;
-
-        double dt = (double)(t1.tv_sec - t0.tv_sec) + 1e-9 * (double)(t1.tv_nsec - t0.tv_nsec);
-        if (!s->have_win) { s->cpu_win_start = t1; s->have_win = 1; s->cpu_acc = 0.0; }
-        s->cpu_acc += dt;
-        double wall = (double)(t1.tv_sec - s->cpu_win_start.tv_sec) +
-                      1e-9 * (double)(t1.tv_nsec - s->cpu_win_start.tv_nsec);
-        if (wall > 0.25) {
-            s->ctl->cpu_load = (float)(s->cpu_acc / wall > 1.0 ? 1.0 : s->cpu_acc / wall);
-            s->cpu_win_start = t1;
-            s->cpu_acc = 0.0;
-        }
-    }
-    mic_ctl_maybe_reopen(s);
 }
 
 static void mic_cleanup(LADSPA_Handle h)
@@ -367,6 +413,7 @@ static void mic_cleanup(LADSPA_Handle h)
     if (s->ctl) s->ctl->alive = 0;
     mic_ctl_close(s);
     nh_ini_free(&s->ini);
+    if (s->nr_ready) nh_nr_free(&s->nr);
     free(s);
 }
 

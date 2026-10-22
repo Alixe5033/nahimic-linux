@@ -59,6 +59,7 @@ MICCFG="$(mktemp -d)"
 mkdir -p "$MICCFG/nahimic-linux"
 cat > "$MICCFG/nahimic-linux/config.ini" <<'EOF'
 mic_enabled = 1
+mic_nr = 0
 mic_gate = 1
 mic_eq = 0
 mic_comp = 0
@@ -70,6 +71,20 @@ mic_gate_attack_s = 0.005
 mic_gate_release_s = 0.15
 EOF
 NAHIMIC_MIC_CTL_PATH="$MICCFG/mic.shm" XDG_CONFIG_HOME="$MICCFG" \
+    ./offline-test --so ./nahimic_capture.so --mic || fail=1
+
+# same signal, noise reduction on and the gate off: the residual must drop further
+cat > "$MICCFG/nahimic-linux/config.ini" <<'EOF'
+mic_enabled = 1
+mic_nr = 1
+mic_nr_over = 1.5
+mic_nr_floor = 0.0316
+mic_gate = 0
+mic_eq = 0
+mic_comp = 0
+mic_mute = 0
+EOF
+NAHIMIC_MIC_CTL_PATH="$MICCFG/mic2.shm" XDG_CONFIG_HOME="$MICCFG" \
     ./offline-test --so ./nahimic_capture.so --mic || fail=1
 rm -rf "$MICCFG"
 

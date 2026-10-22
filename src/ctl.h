@@ -129,7 +129,8 @@ static inline const char *nh_mic_ctl_path(void)
 #define NH_MIC_BANDS 10
 
 enum {
-    NH_MIC_GATE = 0,
+    NH_MIC_NR = 0,      /* noise reduction runs before the gate, as in the original */
+    NH_MIC_GATE,
     NH_MIC_EQ,
     NH_MIC_COMP,
     NH_MIC_MUTE,
@@ -148,6 +149,8 @@ typedef struct {
     float gate_offset_db;
     float gate_depth_db;
     float gate_atk_s, gate_rel_s;
+    float nr_over;                   /* subtraction strength */
+    float nr_floor;                  /* gain floor, 0.0316 = -30 dB */
     float eq_gain[NH_MIC_BANDS];
     float comp_thr_db, comp_ref_db, comp_rate, comp_pre_db;
     float in_gain_db, out_gain_db;
@@ -157,6 +160,7 @@ typedef struct {
     volatile int32_t tui_attached;
     volatile float meter_peak_l, meter_peak_r;
     volatile float meter_gate_db;      /* current gate attenuation */
+    volatile float meter_nr_db;        /* current noise reduction gain */
     volatile float meter_comp_gr_db;   /* current compressor reduction */
     volatile float floor_db;
     volatile int32_t floor_estimating;
@@ -171,6 +175,7 @@ static inline void nh_mic_ctl_defaults(nh_mic_ctl_t *c)
     c->magic = NH_MIC_MAGIC;
     c->version = 1;
     c->enabled = 0;                  /* the user asked for off by default */
+    c->sw[NH_MIC_NR] = 1;
     c->sw[NH_MIC_GATE] = 1;
     c->sw[NH_MIC_EQ] = 1;
     c->sw[NH_MIC_COMP] = 1;
@@ -181,6 +186,8 @@ static inline void nh_mic_ctl_defaults(nh_mic_ctl_t *c)
     c->gate_depth_db = 24.f;
     c->gate_atk_s = 0.005f;
     c->gate_rel_s = 0.15f;
+    c->nr_over = 1.5f;
+    c->nr_floor = 0.0316f;           /* the value in the shipped Global.nsx */
     c->comp_thr_db = -36.f;
     c->comp_ref_db = -12.f;
     c->comp_rate = 0.5f;

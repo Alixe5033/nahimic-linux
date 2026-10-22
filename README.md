@@ -63,11 +63,13 @@ wpctl set-default <id>
 
 | 模块 | 说明 |
 |---|---|
+| 降噪 | 统计式谱减，帧 512 / 跳 256 / sqrt-Hann，判决引导的先验 SNR，噪声底按语音存在与否分别快跟或慢漏；增益下限取原厂 Global.nsx 的 0.0316 即 -30 dB，强度系数默认 1.5 |
 | 噪声门 | 向下扩展器，深度可调而不是硬切；阈值支持手动或自动跟踪噪声底（约 1 到 2 秒收敛），3 dB 迟滞防抖 |
 | 采集 EQ | 31、62、125、250、500、1k、2k、4k、8k、16k 十段，Q 1.4 |
 | 采集压缩 | 两段，200 Hz 分频，阈值 -36 dB，参考 -12 dB，速率 0.5，快慢释放 0.15 / 0.05 秒 |
 
-原版的 AmbientNR、AEC、Beamforming 不在这条链里，属于另外的算法工作。
+降噪对应原版的 AmbientNR，参数名一一对应（Floor、Rate、OverFactor、SNR 与功率平均时间、
+WonderWallFactor、CompensationGainDB）。AEC 与 Beamforming 不在这条链里，属于另外的算法工作。
 
 ## 控制面板
 

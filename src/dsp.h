@@ -216,4 +216,48 @@ void nh_gate_reset(nh_gate_t *g);
 /* stereo linked: pass the louder of the two channels for detection */
 void nh_gate_run(nh_gate_t *g, float *l, float *r, float fs);
 
+/* ------------------------------------------------- noise reduction (STFT) */
+/* Statistical spectral subtraction with a tracked noise floor, the shape the
+ * original capture chain uses (Floor is a gain floor, 0.0316 = -30 dB in the
+ * shipped settings, which only makes sense as a multiplier on the gain). */
+typedef struct {
+    float floor_gain;      /* 0.0316 = -30 dB */
+    float over_factor;     /* aggressiveness, 1..3 */
+    float wonder_wall;     /* extra aggressiveness multiplier */
+    float comp_gain_db;
+    float stat_period_s;
+    float pow_avg_s;
+    float snr_avg_s;
+} nh_nr_cfg_t;
+
+typedef struct {
+    nh_nr_cfg_t cfg;
+    int n, hop, bins;
+    nh_fft_t fft;
+    float *win;         /* sqrt-Hann, n */
+    float *frame[2];    /* n, per channel raw history (unwindowed) */
+    float *wframe[2];   /* n, windowed analysis frame */
+    float *ola[2];      /* n, per channel overlap-add accumulator */
+    float *re[2];       /* n, spectrum scratch */
+    float *im[2];
+    float *npsd;        /* bins, tracked noise power */
+    float *gprev;       /* bins, smoothed gain */
+    float *gamma;       /* bins, posterior SNR of the louder channel */
+    float *gamma_prev;  /* bins, previous frame posterior SNR */
+    float *gsnr;        /* bins, smoothed posterior SNR */
+    float alpha_n, alpha_g, alpha_snr;
+    int primed;
+    int prime_count;
+    float frame_snr;
+    float floor_db;     /* reported estimate */
+    float nr_db;        /* reported current reduction */
+} nh_nr_t;
+
+int nh_nr_init(nh_nr_t *nr, float fs, const nh_nr_cfg_t *cfg);
+void nh_nr_free(nh_nr_t *nr);
+void nh_nr_reset(nh_nr_t *nr);
+/* process exactly hop samples in place; the first hop of output is silence
+ * (frame latency) */
+void nh_nr_run(nh_nr_t *nr, float *l, float *r);
+
 #endif

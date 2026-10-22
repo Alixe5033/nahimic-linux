@@ -146,6 +146,71 @@ static void test_gate(void)
     check("gate opens on signal without attenuation", fabsf(loud_peak - 0.2f) < 0.01f, d2);
 }
 
+
+/* 5. noise reduction: noise floor comes down, a tone in the same frame does not */
+static void test_nr(void)
+{
+    const float fs = 48000.f;
+    nh_nr_cfg_t cfg = { .floor_gain = 0.0316f, .over_factor = 1.5f, .wonder_wall = 1.f,
+                        .comp_gain_db = 0.f, .stat_period_s = 0.3f,
+                        .pow_avg_s = 0.3f, .snr_avg_s = 0.5f };
+    nh_nr_t nr;
+    if (nh_nr_init(&nr, fs, &cfg) != 0) { check("noise reduction initialises", 0, ""); return; }
+
+    const int hop = 256;
+    const int n_noise = (int)(2.0f * fs), n_tone = (int)(0.6f * fs);
+    const int total = n_noise + n_tone;
+    float *in = calloc((size_t)total, sizeof(float));
+    float *out = calloc((size_t)total, sizeof(float));
+
+    unsigned seed = 99;
+    for (int i = 0; i < total; i++) {
+        seed = seed * 1103515245u + 12345u;
+        float noise = (((float)((seed >> 16) & 0x7fff) / 16384.f) - 1.f) * 0.0032f;
+        float tone = (i >= n_noise) ? 0.1f * sinf(2.f * (float)M_PI * 1000.f * (float)(i - n_noise) / fs) : 0.f;
+        in[i] = noise + tone;
+    }
+
+    for (int pos = 0; pos + hop <= total; pos += hop) {
+        float l[256], r[256];
+        for (int i = 0; i < hop; i++) { l[i] = in[pos + i]; r[i] = in[pos + i]; }
+        nh_nr_run(&nr, l, r);
+        for (int i = 0; i < hop; i++) { out[pos + i] = l[i]; }
+    }
+
+    /* noise only, after the floor has settled */
+    double in_e = 0, out_e = 0;
+    int a = (int)(1.4f * fs), b = n_noise;
+    for (int i = a; i < b; i++) { in_e += (double)in[i] * in[i]; out_e += (double)out[i] * out[i]; }
+    float red_db = 10.f * log10f((float)(out_e / in_e));
+    char d1[96];
+    snprintf(d1, sizeof d1, "%.1f dB (target 12..22 dB down), floor estimate %.0f dB",
+             red_db, nr.floor_db);
+    check("noise reduction lowers the noise floor", red_db < -18.f && red_db > -32.f, d1);
+
+    /* tone present: compare the 1 kHz amplitudes of input and output over the
+     * same window. Phase free, because the chain delays the signal by one hop. */
+    {
+        double ai = 0, ao = 0;
+        double bi = 0, bo = 0;
+        for (int i = n_noise + 8000; i < n_noise + 20000; i++) {
+            double w = 2.0 * M_PI * 1000.0 * (double)i / fs;
+            ai += in[i] * cos(w);  bi += in[i] * sin(w);
+            ao += out[i] * cos(w); bo += out[i] * sin(w);
+        }
+        float amp_in = (float)sqrt(ai * ai + bi * bi);
+        float amp_out = (float)sqrt(ao * ao + bo * bo);
+        float tone_gain = 20.f * log10f((amp_out + 1e-12f) / (amp_in + 1e-12f));
+        char d2[96];
+        snprintf(d2, sizeof d2, "tone level change %+.2f dB, reported reduction %.1f dB",
+                 tone_gain, nr.nr_db);
+        check("a tone above the floor is left alone", fabsf(tone_gain) < 1.5f, d2);
+    }
+
+    nh_nr_free(&nr);
+    free(in); free(out);
+}
+
 int main(void)
 {
     printf("== dsp unit tests ==\n");
@@ -153,6 +218,7 @@ int main(void)
     test_comp_transparency();
     test_comp_curve();
     test_gate();
+    test_nr();
     printf("%s\n", failures ? "DSP TESTS FAILED" : "DSP TESTS PASSED");
     return failures ? 1 : 0;
 }

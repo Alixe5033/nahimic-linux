@@ -7,6 +7,8 @@
 
 #include <math.h>
 #include <stdlib.h>
+#include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #ifndef M_PI
@@ -498,4 +500,202 @@ void nh_gate_run(nh_gate_t *g, float *l, float *r, float fs)
 
     *l *= g->gain_lin;
     *r *= g->gain_lin;
+}
+
+/* ------------------------------------------------- noise reduction (STFT) */
+
+int nh_nr_init(nh_nr_t *nr, float fs, const nh_nr_cfg_t *cfg)
+{
+    memset(nr, 0, sizeof(*nr));
+    nr->cfg = *cfg;
+    nr->n = 512;
+    nr->hop = nr->n / 2;
+    nr->bins = nr->n / 2 + 1;
+    if (nh_fft_init(&nr->fft, nr->n) != 0) return -1;
+
+    nr->win = calloc((size_t)nr->n, sizeof(float));
+    for (int ch = 0; ch < 2; ch++) {
+        nr->frame[ch] = calloc((size_t)nr->n, sizeof(float));
+        nr->wframe[ch] = calloc((size_t)nr->n, sizeof(float));
+        nr->ola[ch] = calloc((size_t)nr->n, sizeof(float));
+        nr->re[ch] = calloc((size_t)nr->n, sizeof(float));
+        nr->im[ch] = calloc((size_t)nr->n, sizeof(float));
+    }
+    nr->npsd = calloc((size_t)nr->bins, sizeof(float));
+    nr->gprev = calloc((size_t)nr->bins, sizeof(float));
+    nr->gamma = calloc((size_t)nr->bins, sizeof(float));
+    nr->gamma_prev = calloc((size_t)nr->bins, sizeof(float));
+    nr->gsnr = calloc((size_t)nr->bins, sizeof(float));
+    for (int ch = 0; ch < 2; ch++)
+        if (!nr->frame[ch] || !nr->wframe[ch] || !nr->ola[ch] || !nr->re[ch] || !nr->im[ch])
+            return -1;
+    if (!nr->win || !nr->npsd || !nr->gprev || !nr->gamma ||
+        !nr->gamma_prev || !nr->gsnr) return -1;
+
+    /* sqrt-Hann analysis and synthesis: the product is a periodic Hann, which
+     * sums to exactly one at 50 % overlap, so the overlap-add needs no scaling */
+    for (int i = 0; i < nr->n; i++) {
+        double h = 0.5 * (1.0 - cos(2.0 * M_PI * i / nr->n));
+        nr->win[i] = (float)sqrt(h);
+    }
+
+    nr->alpha_n = cfg->stat_period_s > 0.f
+        ? (float)(1.0 - exp(-(double)nr->hop / (cfg->stat_period_s * fs))) : 1.f;
+    nr->alpha_g = cfg->pow_avg_s > 0.f
+        ? (float)(1.0 - exp(-(double)nr->hop / (cfg->pow_avg_s * fs))) : 1.f;
+    nr->alpha_snr = cfg->snr_avg_s > 0.f
+        ? (float)(1.0 - exp(-(double)nr->hop / (cfg->snr_avg_s * fs))) : 1.f;
+
+    nh_nr_reset(nr);
+    return 0;
+}
+
+void nh_nr_free(nh_nr_t *nr)
+{
+    nh_fft_free(&nr->fft);
+    free(nr->win);
+    for (int ch = 0; ch < 2; ch++) {
+        free(nr->frame[ch]); free(nr->wframe[ch]);
+        free(nr->ola[ch]); free(nr->re[ch]); free(nr->im[ch]);
+    }
+    free(nr->npsd); free(nr->gprev); free(nr->gamma);
+    free(nr->gamma_prev); free(nr->gsnr);
+    memset(nr, 0, sizeof(*nr));
+}
+
+void nh_nr_reset(nh_nr_t *nr)
+{
+    for (int ch = 0; ch < 2; ch++) {
+        memset(nr->frame[ch], 0, (size_t)nr->n * sizeof(float));
+        memset(nr->wframe[ch], 0, (size_t)nr->n * sizeof(float));
+        memset(nr->ola[ch], 0, (size_t)nr->n * sizeof(float));
+    }
+    memset(nr->npsd, 0, (size_t)nr->bins * sizeof(float));
+    memset(nr->gamma, 0, (size_t)nr->bins * sizeof(float));
+    memset(nr->gamma_prev, 0, (size_t)nr->bins * sizeof(float));
+    memset(nr->gsnr, 0, (size_t)nr->bins * sizeof(float));
+    for (int k = 0; k < nr->bins; k++) nr->gprev[k] = 1.f;
+    nr->primed = 0;
+    nr->prime_count = 0;
+    nr->frame_snr = 1.f;
+    nr->floor_db = -90.f;
+    nr->nr_db = 0.f;
+}
+
+/* One hop per call. Both channels are transformed, the gain comes from the
+ * louder channel and is applied to both, so the stereo image stays put. */
+void nh_nr_run(nh_nr_t *nr, float *l, float *r)
+{
+    const int n = nr->n, hop = nr->hop, bins = nr->bins;
+
+    for (int ch = 0; ch < 2; ch++) {
+        const float *src = ch ? r : l;
+        for (int i = 0; i < n - hop; i++) nr->frame[ch][i] = nr->frame[ch][i + hop];
+        for (int i = 0; i < hop; i++) nr->frame[ch][n - hop + i] = src[i];
+        /* window a copy: the history must stay raw or the next frame would be
+         * windowed twice */
+        for (int i = 0; i < n; i++) nr->wframe[ch][i] = nr->frame[ch][i] * nr->win[i];
+        nh_fft_run(&nr->fft, nr->wframe[ch], NULL, nr->re[ch], nr->im[ch], 0);
+    }
+
+    float pow_sum = 0.f, noise_sum = 0.f;
+    /* the first eight frames are averaged so the floor does not start from a
+     * single periodogram draw */
+    const int priming = nr->prime_count < 8;
+    for (int k = 0; k < bins; k++) {
+        float pl = nr->re[0][k] * nr->re[0][k] + nr->im[0][k] * nr->im[0][k];
+        float pr = nr->re[1][k] * nr->re[1][k] + nr->im[1][k] * nr->im[1][k];
+        float p = pl > pr ? pl : pr;
+        if (priming) {
+            nr->npsd[k] += (p - nr->npsd[k]) / (float)(nr->prime_count + 1);
+        }
+        pow_sum += p;
+        noise_sum += nr->npsd[k];
+        nr->gamma[k] = p / (nr->npsd[k] + 1e-20f);
+    }
+    if (priming) {
+        nr->prime_count++;
+        if (nr->prime_count >= 8) nr->primed = 1;
+    }
+
+    /* frame level ratio: below 1.5 the frame looks like noise and the floor
+     * estimate may follow it */
+    float frame_gamma = (noise_sum > 0.f) ? pow_sum / noise_sum : 1.f;
+    nr->frame_snr += (frame_gamma - nr->frame_snr) * nr->alpha_snr;
+    /* noise only frames follow the floor quickly, speech frames leak upwards
+     * very slowly so a wrong start can still recover */
+    {
+        float rate = (frame_gamma < 3.f) ? nr->alpha_n : nr->alpha_n * 0.05f;
+        if (!priming) {
+            for (int k = 0; k < bins; k++) {
+                float pl = nr->re[0][k] * nr->re[0][k] + nr->im[0][k] * nr->im[0][k];
+                float pr = nr->re[1][k] * nr->re[1][k] + nr->im[1][k] * nr->im[1][k];
+                float p = pl > pr ? pl : pr;
+                nr->npsd[k] += (p - nr->npsd[k]) * rate;
+            }
+        }
+    }
+
+    /* over_factor 0 means "no subtraction", which is a legitimate setting for
+     * checking the transform is transparent */
+    float over = nr->cfg.over_factor * nr->cfg.wonder_wall;
+    float floor_g = nr->cfg.floor_gain > 0.f ? nr->cfg.floor_gain : 0.0316f;
+    /* five bin smoothing, then a decision directed a priori SNR: the plain
+     * per-bin subtraction chatters on stationary noise because a single frame's
+     * periodogram has far too much variance */
+    for (int k = 0; k < bins; k++) {
+        float acc = 0.f;
+        int cnt = 0;
+        for (int d = -2; d <= 2; d++) {
+            int j = k + d;
+            if (j < 0) j = 0;
+            if (j >= bins) j = bins - 1;
+            acc += nr->gamma[j];
+            cnt++;
+        }
+        nr->gsnr[k] = acc / (float)cnt;
+    }
+
+    const float dd = 0.94f;   /* decision directed weight */
+    float gsum = 0.f;
+    for (int k = 0; k < bins; k++) {
+        float gs = nr->gsnr[k] / (over > 0.f ? over : 1.f);
+        float ml = gs > 1.f ? gs - 1.f : 0.f;
+        float xi = dd * nr->gprev[k] * nr->gprev[k] * nr->gamma_prev[k] + (1.f - dd) * ml;
+        float g = xi / (1.f + xi);
+        if (g < floor_g) g = floor_g;
+        if (g > 1.f) g = 1.f;
+        /* the decision directed recursion already smooths in time; a second
+         * one pole here only slows convergence towards the floor */
+        nr->gprev[k] = g;
+        nr->gamma_prev[k] = gs;
+        gsum += nr->gprev[k];
+
+        /* apply to both channels, including the mirrored upper half */
+        for (int ch = 0; ch < 2; ch++) {
+            nr->re[ch][k] *= nr->gprev[k];
+            nr->im[ch][k] *= nr->gprev[k];
+            if (k > 0 && k < n - k) {
+                nr->re[ch][n - k] *= nr->gprev[k];
+                nr->im[ch][n - k] *= nr->gprev[k];
+            }
+        }
+    }
+    nr->nr_db = nh_lin_to_db(gsum / (float)bins);
+    nr->floor_db = nh_lin_to_db(sqrtf(noise_sum / (pow_sum + 1e-20f)));
+
+    float makeup = nh_db_to_lin(nr->cfg.comp_gain_db);
+    for (int ch = 0; ch < 2; ch++) {
+        float out[1024];
+        nh_fft_run(&nr->fft, nr->re[ch], nr->im[ch], out, NULL, 1);
+        for (int i = 0; i < n; i++) nr->ola[ch][i] += out[i] * nr->win[i];
+    }
+    for (int i = 0; i < hop; i++) {
+        l[i] = nr->ola[0][i] * makeup;
+        r[i] = nr->ola[1][i] * makeup;
+    }
+    for (int ch = 0; ch < 2; ch++) {
+        for (int i = 0; i < n - hop; i++) nr->ola[ch][i] = nr->ola[ch][i + hop];
+        for (int i = n - hop; i < n; i++) nr->ola[ch][i] = 0.f;
+    }
 }
