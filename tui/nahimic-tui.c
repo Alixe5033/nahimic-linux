@@ -107,6 +107,9 @@ typedef struct {
     const char *cfg_path;
     float sink_volume;
     time_t last_volume_poll;
+    int mic_is_default;
+    int prev_source_id;
+    time_t last_input_poll;
     char status[128];
     time_t status_until;
 } app_t;
@@ -262,7 +265,7 @@ static void draw(app_t *a)
     char buf[4096];
     int o = 0;
 
-    o += snprintf(buf + o, sizeof buf - o, "\033[H");
+    o += snprintf(buf + o, sizeof buf - o, "\033[H\033[J");
     o += snprintf(buf + o, sizeof buf - o,
                   "\033[1m Nahimic Linux\033[0m   %s   CPU %4.1f%%   %s   [%s]\n",
                   c->device, c->cpu_load * 100.f,
@@ -368,7 +371,11 @@ static void draw(app_t *a)
         char mb[32];
         bar(mb, sizeof mb, fmaxf(mc->meter_peak_l, mc->meter_peak_r));
         o += snprintf(buf + o, sizeof buf - o,
-                      "\n in [%s] %.1f dB   gate %+.1f dB   cpu %.1f%%%s\n",
+                      "\n system input: %s%s\n",
+                      a->mic_is_default ? "Nahimic Linux Microphone" : "the built-in microphone",
+                      a->mic_is_default ? "" : "   (press i to switch)");
+        o += snprintf(buf + o, sizeof buf - o,
+                      " in [%s] %.1f dB   gate %+.1f dB   cpu %.1f%%%s\n",
                       mb, mc->meter_peak_l > 1e-6f ? 20.f * log10f(mc->meter_peak_l) : -60.f,
                       mc->meter_gate_db, mc->cpu_load * 100.f,
                       mc->floor_estimating ? "   estimating floor..." : "");
@@ -381,10 +388,11 @@ static void draw(app_t *a)
 
     o += snprintf(buf + o, sizeof buf - o,
                   a->page == TUI_PAGE_MIC
-                  ? "\033[2m tab: render page   up/down select   space toggle   left/right adjust   "
-                    "s save   q quit\033[0m\n"
+                  ? "\033[2m tab: render page   i: route the system input here   up/down select   "
+                    "space toggle   left/right adjust   s save   q quit\033[0m\n"
                   : "\033[2m 1-4 mode   up/down select   space toggle   left/right adjust   "
                     "p preset   m mute   tab: microphone   s save   q quit\033[0m\n");
+    o += snprintf(buf + o, sizeof buf - o, "\033[J");
     fputs(buf, stdout);
     fflush(stdout);
 }
@@ -516,6 +524,97 @@ static void toggle(app_t *a)
     }
 }
 
+
+/* ------------------------------------------------- system microphone switch */
+
+#define MIC_NODE_NAME "effect_output.nahimic_mic"
+
+/* Ask wpctl for the id of a node whose name or description matches needle.
+ * Returns 0 when nothing matches. */
+static int wpctl_find_id(const char *needle)
+{
+    FILE *p = popen("wpctl status 2>/dev/null", "r");
+    if (!p) return 0;
+    char line[256];
+    int id = 0;
+    while (fgets(line, sizeof line, p)) {
+        if (!strstr(line, needle)) continue;
+        char *dot = strchr(line, '.');
+        if (!dot) continue;
+        char *start = line;
+        while (*start && (*start == ' ' || *start == '|' || *start == '\t')) start++;
+        int value = atoi(start);
+        if (value > 0) { id = value; break; }
+    }
+    pclose(p);
+    return id;
+}
+
+static int wpctl_default_is_mic(void)
+{
+    FILE *p = popen("wpctl inspect @DEFAULT_AUDIO_SOURCE@ 2>/dev/null", "r");
+    if (!p) return 0;
+    char line[512];
+    int found = 0;
+    while (fgets(line, sizeof line, p))
+        if (strstr(line, "node.name") && strstr(line, MIC_NODE_NAME)) found = 1;
+    pclose(p);
+    return found;
+}
+
+/* Toggle the system input between the Nahimic microphone and whatever was
+ * default before. Only ever runs on an explicit key press. */
+static void toggle_system_input(app_t *a)
+{
+    if (a->mic_is_default) {
+        int back = a->prev_source_id;
+        if (back <= 0) {
+            FILE *p = popen("wpctl status 2>/dev/null", "r");
+            if (p) {
+                char line[256];
+                while (fgets(line, sizeof line, p)) {
+                    if (!strstr(line, "alsa_input") && !strstr(line, "Audio/Source")) continue;
+                    char *start = line;
+                    while (*start && (*start == ' ' || *start == '|' || *start == '\t')) start++;
+                    int value = atoi(start);
+                    if (value > 0) { back = value; break; }
+                }
+                pclose(p);
+            }
+        }
+        if (back > 0) {
+            char cmd[64];
+            snprintf(cmd, sizeof cmd, "wpctl set-default %d", back);
+            if (system(cmd) == 0) set_status(a, "system input back to node %d", back);
+            else set_status(a, "could not switch the system input back");
+        } else {
+            set_status(a, "no previous input found, use wpctl set-default");
+        }
+    } else {
+        int id = wpctl_find_id("Nahimic Linux Microphone");
+        if (id <= 0) {
+            set_status(a, "Nahimic microphone node not found, restart pipewire");
+            return;
+        }
+        a->prev_source_id = wpctl_find_id("alsa_input");
+        char cmd[64];
+        snprintf(cmd, sizeof cmd, "wpctl set-default %d", id);
+        if (system(cmd) == 0) set_status(a, "system input is now the Nahimic microphone");
+        else set_status(a, "could not switch the system input");
+    }
+    a->mic_is_default = wpctl_default_is_mic();
+    a->last_input_poll = time(NULL);
+}
+
+static void poll_system_input(app_t *a)
+{
+    time_t now = time(NULL);
+    if (now == a->last_input_poll) return;
+    a->last_input_poll = now;
+    if (getenv("NAHIMIC_NO_INPUT_POLL")) return;
+    a->mic_is_default = wpctl_default_is_mic();
+}
+
 /* sink volume feeds the volume dependent bass enhancement */
 static void poll_volume(app_t *a)
 {
@@ -580,6 +679,7 @@ int main(int argc, char **argv)
     int dirty = 1;
     while (!g_quit) {
         poll_volume(&a);
+        poll_system_input(&a);
         if (dirty) { draw(&a); dirty = 0; }
 
         fd_set fds;
@@ -617,6 +717,9 @@ int main(int argc, char **argv)
             a.ctl->mode = k - '1';
             preset_for_mode(&a);
             set_status(&a, "mode: %s", mode_name(a.ctl, a.ctl->mode));
+            break;
+        case 'i':
+            toggle_system_input(&a);
             break;
         case 'r':
             nh_ctl_defaults(a.ctl);
