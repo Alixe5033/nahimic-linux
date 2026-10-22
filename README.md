@@ -92,6 +92,25 @@ TUI 存在时以 TUI 为准。没有 TUI 也能正常工作。
 
 `ctl-dump` 打印这个块的当前内容，方便无 UI 调试。
 
+## 设备识别
+
+插件启动时按下面的顺序挑调音数据：
+
+1. 环境变量 `NAHIMIC_DEVICE=<hwid>`，按子系统号强制指定编译进来的机型，例如 `1D053005`。
+2. 环境变量 `NAHIMIC_DEVICE=/path/to/xxx.nsx`，从调音文件直接加载。这条路径的接口
+   已经定好（`nh_device_load_nsx()`），解析器尚未实现，目前返回 `-ENOSYS` 并回退。
+3. 自动识别：读 `/proc/asound/card*/codec#*` 的 `Subsystem Id`，取前八位与机型表匹配。
+4. 都不匹配时用编译进来的默认机型。
+
+想确认命中了哪一套数据：
+
+```
+./offline-test --device
+```
+
+更换机型仍是 `make profiles` 那一步，加上在 `src/device.c` 的 `profiles[]` 里加一行，
+把生成的表挂上去；插件本身不需要改。
+
 ## 换机型
 
 `src/profiles.h` 由 `tools/gen_profiles.py` 从原厂 .nsx 生成。换机型时：

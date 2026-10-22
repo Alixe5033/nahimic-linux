@@ -10,6 +10,10 @@
 #define NAHIMIC_NUM_MODES 4
 #define NAHIMIC_NUM_EQ_BANDS 10
 #define NAHIMIC_NUM_PRESETS 17
+#define NAHIMIC_ATTEN_BANDS 18
+#define NAHIMIC_RESPONSE_POINTS 7
+#define NAHIMIC_HWID "1D053005C5500100"
+#define NAHIMIC_FORMFACTOR "Speakers"
 
 typedef struct {
     int   use_fir;

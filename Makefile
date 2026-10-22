@@ -3,8 +3,8 @@ CFLAGS  ?= -O2 -g -Wall -Wextra -std=c11 -fPIC -fvisibility=hidden -Isrc
 LDFLAGS ?=
 LDLIBS  ?= -lm
 
-DSP_SRC = src/dsp.c src/ini.c
-HEADERS = src/dsp.h src/ctl.h src/ini.h src/profiles.h src/ladspa.h
+DSP_SRC = src/dsp.c src/ini.c src/device.c
+HEADERS = src/dsp.h src/ctl.h src/ini.h src/device.h src/profiles.h src/ladspa.h
 
 all: nahimic_ladspa.so nahimic-tui offline-test ctl-dump
 

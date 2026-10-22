@@ -101,8 +101,11 @@ def main():
         "bass_enh_vol_thr": num(dev_scalars, "kSet_BassEnhancementGainMaxVolumeThreshold", 0.15),
     }
     INT_DEVICE_FIELDS = {"use_fir", "drc_state", "atten_state", "atten_stereo", "limiter_state", "bass_enh_state"}
-    m = re.search(r"<SMBIOS>\s*<Value>([^<]*)</Value>", open(args.device, encoding="utf-8", errors="replace").read())
+    device_text = open(args.device, encoding="utf-8", errors="replace").read()
+    m = re.search(r"<SMBIOS>\s*<Value>([^<]*)</Value>", device_text)
     hwid = m.group(1).strip() if m else "unknown"
+    m = re.search(r"<FormFactor>\s*<Value>([^<]*)</Value>", device_text)
+    form_factor = m.group(1).strip() if m else "Unknown"
 
 
     thr = floats(dev_blobs.get("kSet_AttenuatorThresholdDBFL", b"\0" * 72))
@@ -154,7 +157,11 @@ def main():
         out.write("#define NAHIMIC_FIR_TAPS %d\n" % len(fir_l))
         out.write("#define NAHIMIC_NUM_MODES %d\n" % len(MODES))
         out.write("#define NAHIMIC_NUM_EQ_BANDS %d\n" % len(BANDS))
-        out.write("#define NAHIMIC_NUM_PRESETS %d\n\n" % len(presets))
+        out.write("#define NAHIMIC_NUM_PRESETS %d\n" % len(presets))
+        out.write("#define NAHIMIC_ATTEN_BANDS %d\n" % len(thr))
+        out.write("#define NAHIMIC_RESPONSE_POINTS %d\n" % len(fr_l))
+        out.write("#define NAHIMIC_HWID \"%s\"\n" % hwid)
+        out.write("#define NAHIMIC_FORMFACTOR \"%s\"\n\n" % form_factor)
 
         out.write("typedef struct {\n")
         for key in dev:

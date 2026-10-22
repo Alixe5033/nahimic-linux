@@ -17,6 +17,7 @@
 #include <stdint.h>
 #include <time.h>
 #include "ladspa.h"
+#include "device.h"
 
 #ifndef M_PI
 #define M_PI 3.14159265358979323846
@@ -341,6 +342,15 @@ int main(int argc, char **argv)
         else if (!strcmp(argv[i], "--out") && i + 1 < argc) outpath = argv[++i];
         else if (!strcmp(argv[i], "--probe")) do_probe = 1;
         else if (!strcmp(argv[i], "--selftest")) do_selftest = 1;
+        else if (!strcmp(argv[i], "--device")) {
+            char hwid[64] = "";
+            const nh_profile_t *p = nh_device_select(hwid, sizeof hwid);
+            printf("resolved: %s\n", hwid);
+            if (p) printf("profile : %s  form factor %s  fir %d taps\n",
+                          p->hwid, p->form_factor, p->fir_taps);
+            else printf("profile : none\n");
+            return p ? 0 : 1;
+        }
         else if (!strcmp(argv[i], "--noise") && i + 1 < argc) { do_noise = 1; seconds = atof(argv[++i]); }
         else if (!strcmp(argv[i], "--help")) {
             printf("usage: %s [--so FILE] [--fs N] [--probe] [--noise SEC] [--in f.wav --out g.wav]\n", argv[0]);

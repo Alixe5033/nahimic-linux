@@ -23,6 +23,7 @@
 #include <unistd.h>
 
 #include "ctl.h"
+#include "device.h"
 #include "dsp.h"
 #include "ini.h"
 #include "ladspa.h"
@@ -67,6 +68,8 @@ static const LADSPA_Descriptor nh_descriptor = {
 typedef struct {
     float fs;
     int hop;
+    const nh_profile_t *prof;
+    char hwid[64];
 
     /* ports */
     const float *in[2];
@@ -205,9 +208,7 @@ static void ctl_open(nh_inst_t *s)
     if (created || s->ctl->magic != NH_CTL_MAGIC) nh_ctl_defaults(s->ctl);
     /* the block is not authoritative until a TUI announces itself */
 
-    char name[NH_NAME_LEN];
-    snprintf(name, sizeof name, "%s", nahimic_device.use_fir ? "APO4 device profile" : "APO4 no FIR");
-    snprintf(s->ctl->device, NH_NAME_LEN, "%s", name);
+    snprintf(s->ctl->device, NH_NAME_LEN, "%.*s", NH_NAME_LEN - 1, s->hwid);
     s->ctl->num_modes = NAHIMIC_NUM_MODES;
     s->ctl->num_presets = NAHIMIC_NUM_PRESETS;
     for (int i = 0; i < NAHIMIC_NUM_MODES; i++)
@@ -275,8 +276,8 @@ static void read_params(nh_inst_t *s, nh_params_t *p)
     p->bass = mode_bass_db(p->mode, NULL, p->sw[NH_SW_BASS]);
     p->treble = mode_treble_db(p->mode, NULL, p->sw[NH_SW_TREBLE]);
     p->voice = mode_voice_db(p->mode, NULL, p->sw[NH_SW_VOICE]);
-    p->in_gain = nh_ini_get_float(&s->ini, "in_gain_db", nahimic_device.master_in_gain);
-    p->out_gain = nh_ini_get_float(&s->ini, "out_gain_db", nahimic_device.master_out_gain);
+    p->in_gain = nh_ini_get_float(&s->ini, "in_gain_db", s->prof->dev->master_in_gain);
+    p->out_gain = nh_ini_get_float(&s->ini, "out_gain_db", s->prof->dev->master_out_gain);
     p->volume = nh_ini_get_float(&s->ini, "volume", 1.f);
 }
 
@@ -286,7 +287,7 @@ static void apply_params(nh_inst_t *s, const nh_params_t *p)
 
     if (p->bass != s->a_bass) {
         for (int ch = 0; ch < 2; ch++)
-            set_shelf(&s->bass[ch], BQ_LOWSHELF, nahimic_device.bass_boost_freq,
+            set_shelf(&s->bass[ch], BQ_LOWSHELF, s->prof->dev->bass_boost_freq,
                       p->bass, 1.0, fs);
         s->a_bass = p->bass;
     }
@@ -335,22 +336,22 @@ static void process_hop(nh_inst_t *s)
     apply_params(s, &p);
 
     const int mode = (p.mode >= 0 && p.mode < NAHIMIC_NUM_MODES) ? p.mode : 0;
-    const int drc_on = p.sw[NH_SW_DRC] && nahimic_device.drc_state;
-    const int prot_on = p.sw[NH_SW_PROTECT] && nahimic_device.atten_state;
-    const int lim_on = p.sw[NH_SW_LIMITER] && nahimic_device.limiter_state;
+    const int drc_on = p.sw[NH_SW_DRC] && s->prof->dev->drc_state;
+    const int prot_on = p.sw[NH_SW_PROTECT] && s->prof->dev->atten_state;
+    const int lim_on = p.sw[NH_SW_LIMITER] && s->prof->dev->limiter_state;
     const float mute = p.sw[NH_SW_MUTE] ? 0.f : 1.f;
     s->bypass_flag = p.sw[NH_SW_BYPASS];
 
     /* volume dependent bass enhancement: corner slides from freq_max at zero
      * volume to freq_thr at the threshold, gain scales with the same ratio */
-    if (nahimic_device.bass_enh_state) {
-        float thr = nahimic_device.bass_enh_vol_thr > 0.f ? nahimic_device.bass_enh_vol_thr : 0.15f;
+    if (s->prof->dev->bass_enh_state) {
+        float thr = s->prof->dev->bass_enh_vol_thr > 0.f ? s->prof->dev->bass_enh_vol_thr : 0.15f;
         float k = thr > 0.f ? (thr - p.volume) / thr : 0.f;
         if (k < 0.f) k = 0.f;
         if (k > 1.f) k = 1.f;
-        float gain_db = nahimic_device.bass_enh_gain_db * k;
-        float freq = nahimic_device.bass_enh_freq_max +
-                     (nahimic_device.bass_enh_freq_thr - nahimic_device.bass_enh_freq_max) * k;
+        float gain_db = s->prof->dev->bass_enh_gain_db * k;
+        float freq = s->prof->dev->bass_enh_freq_max +
+                     (s->prof->dev->bass_enh_freq_thr - s->prof->dev->bass_enh_freq_max) * k;
         if (fabsf(gain_db - s->a_bass_dyn) > 0.01f) {
             for (int ch = 0; ch < 2; ch++)
                 set_shelf(&s->bass_dyn[ch], BQ_LOWSHELF, freq, gain_db, 0.9, s->fs);
@@ -358,7 +359,7 @@ static void process_hop(nh_inst_t *s)
         }
     } else if (s->a_bass_dyn != 0.f) {
         for (int ch = 0; ch < 2; ch++)
-            set_shelf(&s->bass_dyn[ch], BQ_LOWSHELF, nahimic_device.bass_enh_freq_max, 0.0, 0.9, s->fs);
+            set_shelf(&s->bass_dyn[ch], BQ_LOWSHELF, s->prof->dev->bass_enh_freq_max, 0.0, 0.9, s->fs);
         s->a_bass_dyn = 0.f;
     }
 
@@ -378,7 +379,7 @@ static void process_hop(nh_inst_t *s)
     }
 
     /* 2. device optimisation FIR, 2048 taps, partitioned convolution */
-    if (nahimic_device.use_fir) {
+    if (s->prof->dev->use_fir) {
         nh_conv_run(&s->conv[0], s->pre[0], s->pre[0]);
         nh_conv_run(&s->conv[1], s->pre[1], s->pre[1]);
     }
@@ -394,15 +395,15 @@ static void process_hop(nh_inst_t *s)
     float drc_target = 1.f;
     if (drc_on) {
         float lvl_db = nh_lin_to_db(peak_in);
-        float thr = nahimic_device.drc_threshold_db;
-        float slope = 1.f - nahimic_device.drc_rate;
+        float thr = s->prof->dev->drc_threshold_db;
+        float slope = 1.f - s->prof->dev->drc_rate;
         if (slope < 0.f) slope = 0.f;
         if (slope > 1.f) slope = 1.f;
         float over = lvl_db - thr;
         float gr_db = over > 0.f ? -over * slope : 0.f;
         if (gr_db < s->drc_gr_db) s->drc_gr_db = gr_db;          /* fast down */
         else s->drc_gr_db += (gr_db - s->drc_gr_db) * 0.02f;      /* slow up */
-        drc_target = nh_db_to_lin(s->drc_gr_db + nahimic_device.drc_output_gain_db);
+        drc_target = nh_db_to_lin(s->drc_gr_db + s->prof->dev->drc_output_gain_db);
     }
 
     for (int j = 0; j < n; j++) {
@@ -497,15 +498,20 @@ static void *nh_instantiate(const LADSPA_Descriptor *d, unsigned long fs)
     s->hop = HOP;
     s->ctl_fd = -1;
 
+    /* pick the tuning profile: env override, else this machine's codec
+     * subsystem, else the built-in default */
+    s->prof = nh_device_select(s->hwid, sizeof s->hwid);
+    if (!s->prof) { free(s); return NULL; }
+
     nh_ini_init(&s->ini);
     nh_ini_load(&s->ini, nh_config_path());
 
     /* protection thresholds: profile table low band plus two defaults */
     float lo = -6.f;
     int seen = 0;
-    for (int i = 0; i < 7 && i < 18; i++) {
-        if (nahimic_atten_threshold_db[i] < 0.f) {
-            if (!seen || nahimic_atten_threshold_db[i] > lo) lo = nahimic_atten_threshold_db[i];
+    for (int i = 0; i < 7 && i < s->prof->atten_bands; i++) {
+        if (s->prof->atten_threshold_db[i] < 0.f) {
+            if (!seen || s->prof->atten_threshold_db[i] > lo) lo = s->prof->atten_threshold_db[i];
             seen = 1;
         }
     }
@@ -517,12 +523,12 @@ static void *nh_instantiate(const LADSPA_Descriptor *d, unsigned long fs)
     s->lim_gain = 1.f;
 
     for (int ch = 0; ch < 2; ch++) {
-        if (nh_conv_init(&s->conv[ch], ch ? nahimic_device_fir_r : nahimic_device_fir_l,
+        if (nh_conv_init(&s->conv[ch], ch ? s->prof->fir_right : s->prof->fir_left,
                          NAHIMIC_FIR_TAPS, HOP) != 0)
             goto fail;
         nh_split_init(&s->split[ch], s->fs, 250.f, 4000.f);
     }
-    nh_env_init(&s->drc_env, nahimic_device.drc_attack_s, nahimic_device.drc_release_s, s->fs);
+    nh_env_init(&s->drc_env, s->prof->dev->drc_attack_s, s->prof->dev->drc_release_s, s->fs);
     for (int b = 0; b < 3; b++) nh_env_init(&s->prot_env[b], 0.005f, 0.08f, s->fs);
 
     /* force a full parameter application on the first hop */
