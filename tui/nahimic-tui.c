@@ -108,7 +108,7 @@ typedef struct {
     float sink_volume;
     time_t last_volume_poll;
     int mic_is_default;
-    int prev_source_id;
+    char prev_source[256];
     time_t last_input_poll;
     char status[128];
     time_t status_until;
@@ -527,82 +527,87 @@ static void toggle(app_t *a)
 
 /* ------------------------------------------------- system microphone switch */
 
+/* pactl names sources, so the previous input can be remembered across sessions;
+ * wpctl only accepts numeric ids that change on every restart. */
 #define MIC_NODE_NAME "effect_output.nahimic_mic"
 
-/* Ask wpctl for the id of a node whose name or description matches needle.
- * Returns 0 when nothing matches. */
-static int wpctl_find_id(const char *needle)
+static int pactl_default_source(char *out, size_t len)
 {
-    FILE *p = popen("wpctl status 2>/dev/null", "r");
-    if (!p) return 0;
+    if (out && len) out[0] = 0;
+    FILE *p = popen("pactl get-default-source 2>/dev/null", "r");
+    if (!p) return -1;
     char line[256];
-    int id = 0;
-    while (fgets(line, sizeof line, p)) {
-        if (!strstr(line, needle)) continue;
-        char *dot = strchr(line, '.');
-        if (!dot) continue;
-        char *start = line;
-        while (*start && (*start == ' ' || *start == '|' || *start == '\t')) start++;
-        int value = atoi(start);
-        if (value > 0) { id = value; break; }
+    int ok = -1;
+    if (fgets(line, sizeof line, p)) {
+        line[strcspn(line, "\r\n")] = 0;
+        if (line[0] && out) { snprintf(out, len, "%s", line); ok = 0; }
     }
     pclose(p);
-    return id;
+    return ok;
 }
 
-static int wpctl_default_is_mic(void)
+static void pactl_set_default_source(const char *name)
 {
-    FILE *p = popen("wpctl inspect @DEFAULT_AUDIO_SOURCE@ 2>/dev/null", "r");
-    if (!p) return 0;
-    char line[512];
-    int found = 0;
-    while (fgets(line, sizeof line, p))
-        if (strstr(line, "node.name") && strstr(line, MIC_NODE_NAME)) found = 1;
-    pclose(p);
-    return found;
+    if (!name || !*name) return;
+    char cmd[320];
+    snprintf(cmd, sizeof cmd, "pactl set-default-source '%s' 2>/dev/null", name);
+    system(cmd);
 }
 
-/* Toggle the system input between the Nahimic microphone and whatever was
- * default before. Only ever runs on an explicit key press. */
+/* first real capture device: skips monitors and the filter itself */
+static int first_real_source(char *out, size_t len)
+{
+    if (out && len) out[0] = 0;
+    FILE *p = popen("pactl list short sources 2>/dev/null", "r");
+    if (!p) return -1;
+    char line[512];
+    int ok = -1;
+    while (fgets(line, sizeof line, p)) {
+        char *field = strchr(line, '\t');
+        if (!field) continue;
+        field++;
+        char *name = field;
+        char *end = strchr(name, '\t');
+        if (!end) continue;
+        *end = 0;
+        if (strstr(name, ".monitor")) continue;
+        if (strstr(name, MIC_NODE_NAME)) continue;
+        if (out) { snprintf(out, len, "%s", name); ok = 0; }
+        break;
+    }
+    pclose(p);
+    return ok;
+}
+
 static void toggle_system_input(app_t *a)
 {
-    if (a->mic_is_default) {
-        int back = a->prev_source_id;
-        if (back <= 0) {
-            FILE *p = popen("wpctl status 2>/dev/null", "r");
-            if (p) {
-                char line[256];
-                while (fgets(line, sizeof line, p)) {
-                    if (!strstr(line, "alsa_input") && !strstr(line, "Audio/Source")) continue;
-                    char *start = line;
-                    while (*start && (*start == ' ' || *start == '|' || *start == '\t')) start++;
-                    int value = atoi(start);
-                    if (value > 0) { back = value; break; }
-                }
-                pclose(p);
-            }
-        }
-        if (back > 0) {
-            char cmd[64];
-            snprintf(cmd, sizeof cmd, "wpctl set-default %d", back);
-            if (system(cmd) == 0) set_status(a, "system input back to node %d", back);
-            else set_status(a, "could not switch the system input back");
-        } else {
-            set_status(a, "no previous input found, use wpctl set-default");
-        }
-    } else {
-        int id = wpctl_find_id("Nahimic Linux Microphone");
-        if (id <= 0) {
-            set_status(a, "Nahimic microphone node not found, restart pipewire");
+    char current[256];
+    if (pactl_default_source(current, sizeof current) != 0) {
+        set_status(a, "cannot read the default input, is pipewire-pulse running?");
+        return;
+    }
+
+    if (!strcmp(current, MIC_NODE_NAME)) {
+        char back[256];
+        snprintf(back, sizeof back, "%s", nh_ini_get(&a->ini, "mic_prev_source", ""));
+        if (!back[0] && first_real_source(back, sizeof back) != 0) {
+            set_status(a, "no other input found, use pactl set-default-source");
             return;
         }
-        a->prev_source_id = wpctl_find_id("alsa_input");
-        char cmd[64];
-        snprintf(cmd, sizeof cmd, "wpctl set-default %d", id);
-        if (system(cmd) == 0) set_status(a, "system input is now the Nahimic microphone");
-        else set_status(a, "could not switch the system input");
+        pactl_set_default_source(back);
+        if (!strcmp(back, MIC_NODE_NAME) || !back[0]) {
+            set_status(a, "could not switch the system input back");
+            return;
+        }
+        set_status(a, "system input back to %s", back);
+    } else {
+        snprintf(a->prev_source, sizeof a->prev_source, "%s", current);
+        nh_ini_set(&a->ini, "mic_prev_source", current);
+        nh_ini_save(&a->ini, a->cfg_path, "nahimic-linux settings");
+        pactl_set_default_source(MIC_NODE_NAME);
+        set_status(a, "system input is now the Nahimic microphone");
     }
-    a->mic_is_default = wpctl_default_is_mic();
+    a->mic_is_default = !strcmp(current, MIC_NODE_NAME) ? 0 : 1;
     a->last_input_poll = time(NULL);
 }
 
@@ -612,7 +617,9 @@ static void poll_system_input(app_t *a)
     if (now == a->last_input_poll) return;
     a->last_input_poll = now;
     if (getenv("NAHIMIC_NO_INPUT_POLL")) return;
-    a->mic_is_default = wpctl_default_is_mic();
+    char name[256];
+    if (pactl_default_source(name, sizeof name) == 0)
+        a->mic_is_default = !strcmp(name, MIC_NODE_NAME);
 }
 
 /* sink volume feeds the volume dependent bass enhancement */
