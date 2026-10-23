@@ -959,13 +959,13 @@ int main(int argc, char **argv)
             break;
         case 'j':
             if (a.page == TUI_PAGE_MIC) a.mrow = (a.mrow + 1) % MROW_COUNT;
-            else if (a.page == TUI_PAGE_EQ) eq_adjust(&a, +1);
+            else if (a.page == TUI_PAGE_EQ) eq_adjust(&a, -1);
             else if (a.page == TUI_PAGE_PEQ) a.prow = (a.prow + 1) % NH_MAX_BANDS;
             else a.row = (a.row + 1) % ROW_COUNT;
             break;
         case 'k':
             if (a.page == TUI_PAGE_MIC) a.mrow = (a.mrow + MROW_COUNT - 1) % MROW_COUNT;
-            else if (a.page == TUI_PAGE_EQ) eq_adjust(&a, -1);
+            else if (a.page == TUI_PAGE_EQ) eq_adjust(&a, +1);
             else if (a.page == TUI_PAGE_PEQ) a.prow = (a.prow + NH_MAX_BANDS - 1) % NH_MAX_BANDS;
             else a.row = (a.row + ROW_COUNT - 1) % ROW_COUNT;
             break;
