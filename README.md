@@ -75,9 +75,20 @@ wpctl set-default <id>
 降噪对应原版的 AmbientNR，参数名一一对应（Floor、Rate、OverFactor、SNR 与功率平均时间、
 WonderWallFactor、CompensationGainDB）。AEC 与 Beamforming 不在这条链里，属于另外的算法工作。
 
-## 参数均衡的配置
+## 参数均衡
 
-十个滤波器写在配置文件里，`peq1` 到 `peq10`，格式是 `类型,频率,增益dB,Q`：
+十个滤波器有独立的编辑页：面板里按两次 tab 进入 `Parametric EQ` 页。
+
+```
+ Parametric EQ   on   editing: gain
+ > 1 [x] peak     1000 Hz  +6.0 dB Q 1.00
+   2 [ ] peak     1000 Hz  +0.0 dB Q 1.00
+```
+
+上下选滤波器，`t` 在类型、频率、增益、Q、开关之间切换编辑对象，左右调值，
+空格开关这一条。保存后写回配置文件。
+
+配置文件里同样可写，`peq1` 到 `peq10`，格式是 `类型,频率,增益dB,Q`：
 
 ```
 peq = 1
@@ -86,9 +97,8 @@ peq2 = highshelf,8000,-2,0.7
 peq3 = hpf,40,0,0.707
 ```
 
-类型可取 `lpf`、`hpf`、`bpf`、`notch`、`apf`、`peak`、`lowshelf`、`highshelf`，
-写到几条就生效几条，最多十条。面板里只给开关，编辑在文件里完成——这样导入耳机的
-校正曲线最直接。注意它与十段 EQ 是串联的，两者都会作用。
+类型可取 `lpf`、`hpf`、`bpfs`、`bpf`、`notch`、`apf`、`peak`、`lowshelf`、`highshelf`。
+注意它与十段 EQ 是串联的，两者都会作用。
 
 ## 虚拟环绕
 
@@ -132,7 +142,7 @@ nahimic-tui
 段数往上会在分频点出现最多 1.4 dB 的凹陷，测试里量化过。
 
 按键：`1-4` 切模式，上下选行，空格开关，左右调增益或切预设，
-`p` 切预设，`m` 静音，`tab` 在渲染页与麦克风页之间切换，
+`p` 切预设，`m` 静音，`tab` 在渲染、麦克风、参数均衡三页之间循环，
 `s` 存到 `~/.config/nahimic-linux/config.ini`，`q` 退出。
 
 模式会带出该模式的低音、高音、人声增益和 EQ 预设；行内左右键是相对偏移，

@@ -66,6 +66,13 @@ typedef struct {
     float spatial_angle;                /* virtual speaker angle in degrees */
     float widen_width;                  /* 0..1, side boost for stereo widening */
     float vboost_db;                    /* volume boost in dB */
+    /* parametric correction EQ, ten slots, edited from the third panel page */
+    int32_t peq_count;
+    int32_t peq_on[NH_MAX_BANDS];
+    int32_t peq_type[NH_MAX_BANDS];
+    float peq_freq[NH_MAX_BANDS];
+    float peq_gain[NH_MAX_BANDS];
+    float peq_q[NH_MAX_BANDS];
 
     /* ---- written by the plugin, read by the TUI ---- */
     volatile int32_t alive;
@@ -107,6 +114,14 @@ static inline void nh_ctl_defaults(nh_ctl_t *c)
     c->spatial_angle = 30.f;
     c->widen_width = 0.5f;
     c->vboost_db = 6.f;
+    c->peq_count = NH_MAX_BANDS;
+    for (int i = 0; i < NH_MAX_BANDS; i++) {
+        c->peq_on[i] = 0;
+        c->peq_type[i] = 7;          /* BQ_PEAK */
+        c->peq_freq[i] = 1000.f;
+        c->peq_gain[i] = 0.f;
+        c->peq_q[i] = 1.f;
+    }
 }
 
 /* Lock-free-ish snapshot helpers. A torn read is possible in theory but the

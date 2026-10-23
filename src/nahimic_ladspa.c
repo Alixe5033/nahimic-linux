@@ -100,7 +100,8 @@ typedef struct {
     float a_spatial_angle;
     nh_bq_t peq[10][2];
     int peq_count;
-    float a_peq[10];
+    int a_peq_on[10], a_peq_type[10];
+    float a_peq_freq[10], a_peq_gain[10], a_peq_q[10];
     nh_bq_t widen_hp[2], widen_lp[2];
     float a_widen_width;
 
@@ -264,6 +265,8 @@ typedef struct {
     int spatial_on;
     float spatial_angle;
     int widen_on, vboost_on;
+    int peq_n, peq_type[10], peq_on_slot[10];
+    float peq_freq[10], peq_gain[10], peq_q[10];
     float widen_width, vboost_db;
     float comp_thr, comp_rate, comp_ref, comp_attack, comp_release;
     int have;
@@ -296,6 +299,14 @@ static void read_params(nh_inst_t *s, nh_params_t *p)
         p->spatial_angle = s->ctl->spatial_angle;
         p->widen_on = s->ctl->sw[NH_SW_WIDEN];
         p->widen_width = s->ctl->widen_width;
+        p->peq_n = s->ctl->peq_count > 10 ? 10 : s->ctl->peq_count;
+        for (int i = 0; i < p->peq_n; i++) {
+            p->peq_on_slot[i] = s->ctl->peq_on[i];
+            p->peq_type[i] = s->ctl->peq_type[i];
+            p->peq_freq[i] = s->ctl->peq_freq[i];
+            p->peq_gain[i] = s->ctl->peq_gain[i];
+            p->peq_q[i] = s->ctl->peq_q[i];
+        }
         p->vboost_on = s->ctl->sw[NH_SW_VBOOST];
         p->vboost_db = s->ctl->vboost_db;
         if (!p->sw[NH_SW_EQ]) p->preset = -2; /* forced flat */
@@ -329,6 +340,34 @@ static void read_params(nh_inst_t *s, nh_params_t *p)
     p->spatial_angle = nh_ini_get_float(&s->ini, "spatial_angle", 30.f);
     p->widen_on = nh_ini_get_int(&s->ini, "widen", 0);
     p->widen_width = nh_ini_get_float(&s->ini, "widen_width", 0.5f);
+    p->peq_n = 10;
+    for (int i = 0; i < 10; i++) {
+        char key[16];
+        snprintf(key, sizeof key, "peq%d", i + 1);
+        const char *spec = nh_ini_get(&s->ini, key, NULL);
+        p->peq_on_slot[i] = 0;
+        p->peq_type[i] = BQ_PEAK;
+        p->peq_freq[i] = 1000.f;
+        p->peq_gain[i] = 0.f;
+        p->peq_q[i] = 1.f;
+        if (!spec || !*spec) continue;
+        char type[24] = "";
+        float f = 0.f, g = 0.f, q = 1.f;
+        if (sscanf(spec, "%23[^,],%f,%f,%f", type, &f, &g, &q) < 3) continue;
+        int t = BQ_PEAK;
+        if (!strcmp(type, "lpf")) t = BQ_LPF;
+        else if (!strcmp(type, "hpf")) t = BQ_HPF;
+        else if (!strcmp(type, "bpf")) t = BQ_BPF_PEAK;
+        else if (!strcmp(type, "notch")) t = BQ_NOTCH;
+        else if (!strcmp(type, "apf")) t = BQ_APF;
+        else if (!strcmp(type, "lowshelf")) t = BQ_LOWSHELF;
+        else if (!strcmp(type, "highshelf")) t = BQ_HIGHSHELF;
+        p->peq_on_slot[i] = 1;
+        p->peq_type[i] = t;
+        p->peq_freq[i] = f;
+        p->peq_gain[i] = g;
+        p->peq_q[i] = q;
+    }
     p->vboost_on = nh_ini_get_int(&s->ini, "vboost", 0);
     p->vboost_db = nh_ini_get_float(&s->ini, "vboost_db", 6.f);
     p->in_gain = nh_ini_get_float(&s->ini, "in_gain_db", s->prof->dev->master_in_gain);
@@ -394,6 +433,25 @@ static void apply_params(nh_inst_t *s, const nh_params_t *p)
     }
 
     nh_ramp_set(&s->in_ramp, nh_db_to_lin(p->in_gain), 0.002f);
+    for (int k = 0; k < 10; k++) {
+        int on = (k < p->peq_n) ? p->peq_on_slot[k] : 0;
+        if (on != s->a_peq_on[k] || p->peq_type[k] != s->a_peq_type[k] ||
+            p->peq_freq[k] != s->a_peq_freq[k] || p->peq_gain[k] != s->a_peq_gain[k] ||
+            p->peq_q[k] != s->a_peq_q[k]) {
+            /* an inactive slot is rebuilt as a flat peak so it costs nothing */
+            nh_bq_coef_t c = on
+                ? nh_bq_design(p->peq_type[k], p->peq_freq[k], p->peq_q[k], p->peq_gain[k], 1.0, s->fs)
+                : nh_bq_design(BQ_PEAK, 1000.0, 1.0, 0.0, 1.0, s->fs);
+            for (int ch = 0; ch < 2; ch++) s->peq[k][ch].c = c;
+            s->a_peq_on[k] = on;
+            s->a_peq_type[k] = p->peq_type[k];
+            s->a_peq_freq[k] = p->peq_freq[k];
+            s->a_peq_gain[k] = p->peq_gain[k];
+            s->a_peq_q[k] = p->peq_q[k];
+        }
+    }
+    s->peq_count = 10;
+
     {
         float out_db = p->out_gain + (p->vboost_on ? p->vboost_db : 0.f);
         nh_ramp_set(&s->out_ramp, nh_db_to_lin(out_db), 0.002f);
@@ -635,39 +693,6 @@ static void *nh_instantiate(const LADSPA_Descriptor *d, unsigned long fs)
             goto fail;
     }
     {
-        /* parametric correction EQ: peq1..peq10 = "type,freq,gain,q" */
-        s->peq_count = 0;
-        for (int i = 1; i <= 10; i++) {
-            char key[16];
-            snprintf(key, sizeof key, "peq%d", i);
-            const char *spec = nh_ini_get(&s->ini, key, NULL);
-            if (!spec || !*spec) continue;
-            char type[24] = "";
-            float freq = 0.f, gain = 0.f, q = 1.f;
-            if (sscanf(spec, "%23[^,],%f,%f,%f", type, &freq, &gain, &q) < 3) continue;
-            int t = BQ_PEAK;
-            if (!strcmp(type, "lpf")) t = BQ_LPF;
-            else if (!strcmp(type, "hpf")) t = BQ_HPF;
-            else if (!strcmp(type, "bpf")) t = BQ_BPF_PEAK;
-            else if (!strcmp(type, "notch")) t = BQ_NOTCH;
-            else if (!strcmp(type, "apf")) t = BQ_APF;
-            else if (!strcmp(type, "lowshelf")) t = BQ_LOWSHELF;
-            else if (!strcmp(type, "highshelf")) t = BQ_HIGHSHELF;
-            int idx = s->peq_count++;
-            for (int ch = 0; ch < 2; ch++)
-                s->peq[idx][ch].c = nh_bq_design(t, freq, q, gain, 1.0, s->fs);
-            s->a_peq[idx] = 1e9f;
-        }
-        /* widening works on the side signal between these corners */
-        float wlo = nh_ini_get_float(&s->ini, "widen_low_hz", 200.f);
-        float whi = nh_ini_get_float(&s->ini, "widen_high_hz", 8000.f);
-        for (int ch = 0; ch < 2; ch++) {
-            s->widen_hp[ch].c = nh_bq_design(BQ_HPF, wlo, 0.7071, 0, 1, s->fs);
-            s->widen_lp[ch].c = nh_bq_design(BQ_LPF, whi, 0.7071, 0, 1, s->fs);
-        }
-    }
-
-    {
         /* the HRTF set: env override, then the installed path, then the repo */
         const char *hrir_path = getenv("NAHIMIC_HRIR");
         char fallback[512];
@@ -749,6 +774,7 @@ static void *nh_instantiate(const LADSPA_Descriptor *d, unsigned long fs)
     s->a_bass = s->a_treble = s->a_voice = 1e9f;
     s->a_comp_thr = s->a_comp_rate = 1e9f;
     s->a_comp_bands = -1;
+    for (int k = 0; k < 10; k++) { s->a_peq_on[k] = -1; s->a_peq_type[k] = -1; }
     for (int i = 0; i < NH_MAX_BANDS; i++) s->a_eq[i] = 1e9f;
     s->a_mode = -1;
 

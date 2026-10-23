@@ -82,6 +82,13 @@ static const char *row_label[ROW_COUNT] = {
 
 #define TUI_PAGE_RENDER 0
 #define TUI_PAGE_MIC 1
+#define TUI_PAGE_PEQ 2
+#define TUI_PAGE_COUNT 3
+
+/* indexed by the filter type value used in the control block */
+static const char *peq_type_name[10] = { "?", "lpf", "hpf", "bpfs", "bpf",
+                                         "notch", "apf", "peak", "lowshelf", "highshelf" };
+static const int peq_type_min = 1, peq_type_max = 9;
 
 enum {
     MROW_ENABLE = 0,
@@ -108,6 +115,8 @@ typedef struct {
     int mic_fd;
     int page;
     int mrow;
+    int prow;
+    int pfield;
     int row;
     nh_ini_t ini;
     const char *cfg_path;
@@ -202,6 +211,22 @@ static void load_ini_into_ctl(app_t *a)
     c->mode = nh_ini_get_int(&a->ini, "mode", c->mode);
     c->spatial_angle = nh_ini_get_float(&a->ini, "spatial_angle", c->spatial_angle);
     c->widen_width = nh_ini_get_float(&a->ini, "widen_width", c->widen_width);
+    for (int i = 0; i < NH_MAX_BANDS; i++) {
+        char key[16];
+        snprintf(key, sizeof key, "peq%d", i + 1);
+        const char *spec = nh_ini_get(&a->ini, key, NULL);
+        if (!spec || !*spec) continue;
+        char type[24] = "";
+        float f = 1000.f, g = 0.f, q = 1.f;
+        if (sscanf(spec, "%23[^,],%f,%f,%f", type, &f, &g, &q) < 3) continue;
+        int t = 7;
+        for (int k = 1; k <= 9; k++) if (!strcmp(type, peq_type_name[k])) t = k;
+        c->peq_on[i] = 1;
+        c->peq_type[i] = t;
+        c->peq_freq[i] = f;
+        c->peq_gain[i] = g;
+        c->peq_q[i] = q;
+    }
     c->vboost_db = nh_ini_get_float(&a->ini, "vboost_db", c->vboost_db);
     c->comp_bands = nh_ini_get_int(&a->ini, "comp_bands", c->comp_bands);
     for (int i = 0; i < NH_SW_COUNT; i++) {
@@ -230,6 +255,17 @@ static void save_ini(app_t *a)
     nh_ini_set_int(&a->ini, "mode", c->mode);
     nh_ini_set_float(&a->ini, "spatial_angle", c->spatial_angle);
     nh_ini_set_float(&a->ini, "widen_width", c->widen_width);
+    for (int i = 0; i < NH_MAX_BANDS; i++) {
+        char key[16];
+        snprintf(key, sizeof key, "peq%d", i + 1);
+        if (!c->peq_on[i]) { nh_ini_set(&a->ini, key, ""); continue; }
+        char buf[96];
+        int t = c->peq_type[i];
+        if (t < 1 || t > 9) t = 7;
+        snprintf(buf, sizeof buf, "%s,%.0f,%.1f,%.2f", peq_type_name[t],
+                 c->peq_freq[i], c->peq_gain[i], c->peq_q[i]);
+        nh_ini_set(&a->ini, key, buf);
+    }
     nh_ini_set_float(&a->ini, "vboost_db", c->vboost_db);
     nh_ini_set_int(&a->ini, "comp_bands", c->comp_bands);
     for (int i = 0; i < NH_SW_COUNT; i++) nh_ini_set_int(&a->ini, keys[i], c->sw[i]);
@@ -373,6 +409,33 @@ static void draw(app_t *a)
                   c->meter_gr_db, c->meter_prot_db, a->sink_volume * 100.f);
     }
 
+    if (a->page == TUI_PAGE_PEQ) {
+        static const char *field_name[5] = { "type", "frequency", "gain", "Q", "enabled" };
+        o += snprintf(buf + o, sizeof buf - o,
+                      "\n\033[1m Parametric EQ\033[0m   %s   editing: %s\n",
+                      c->sw[NH_SW_PEQ] ? "on" : "off", field_name[a->pfield & 7]);
+        const char *hl = "\033[4m", *he = "\033[24m";
+        for (int r = 0; r < NH_MAX_BANDS; r++) {
+            int ty = c->peq_type[r];
+            if (ty < 1 || ty > 9) ty = 7;
+            char row[192];
+            snprintf(row, sizeof row, "%s%s%2d %s %s%s%s %6.0f Hz %s%+5.1f dB%s %sQ %.2f%s",
+                     (r == a->prow) ? "\033[7m" : "",
+                     (r == a->prow) ? ">" : " ",
+                     r + 1,
+                     c->peq_on[r] ? "[x]" : "[ ]",
+                     a->pfield == 0 ? hl : "", peq_type_name[ty], a->pfield == 0 ? he : "",
+                     c->peq_freq[r],
+                     a->pfield == 2 ? hl : "", c->peq_gain[r], a->pfield == 2 ? he : "",
+                     a->pfield == 3 ? hl : "", c->peq_q[r], a->pfield == 3 ? he : "");
+            o += snprintf(buf + o, sizeof buf - o, " %s%s\n", row,
+                          (r == a->prow) ? "\033[0m" : "");
+        }
+        o += snprintf(buf + o, sizeof buf - o,
+                      "\n\033[2m tab: next page   up/down: filter   t: field   left/right: adjust   "
+                      "space: enable   s: save   q: quit\033[0m\n");
+    }
+
     if (a->page == TUI_PAGE_MIC && a->mic) {
         nh_mic_ctl_t *mc = a->mic;
         o += snprintf(buf + o, sizeof buf - o, "\n\033[1m Microphone\033[0m\n");
@@ -422,12 +485,13 @@ static void draw(app_t *a)
     else
         o += snprintf(buf + o, sizeof buf - o, "\n\n");
 
-    o += snprintf(buf + o, sizeof buf - o,
-                  a->page == TUI_PAGE_MIC
-                  ? "\033[2m tab: render page   i: route the system input here   up/down select   "
-                    "space toggle   left/right adjust   s save   q quit\033[0m\n"
-                  : "\033[2m 1-4 mode   up/down select   space toggle   left/right adjust   "
-                    "p preset   m mute   tab: microphone   s save   q quit\033[0m\n");
+    if (a->page != TUI_PAGE_PEQ)
+        o += snprintf(buf + o, sizeof buf - o,
+                      a->page == TUI_PAGE_MIC
+                      ? "\033[2m tab: next page   i: route the system input here   up/down select   "
+                        "space toggle   left/right adjust   s save   q quit\033[0m\n"
+                      : "\033[2m 1-4 mode   up/down select   space toggle   left/right adjust   "
+                        "p preset   m mute   tab: microphone   s save   q quit\033[0m\n");
     o += snprintf(buf + o, sizeof buf - o, "\033[J");
     fputs(buf, stdout);
     fflush(stdout);
@@ -464,6 +528,44 @@ static void preset_for_mode(app_t *a)
         c->preset_mode[c->eq_preset] == c->mode)
         return;
     c->eq_preset = NH_PRESET_CUSTOM;
+}
+
+static void peq_adjust(app_t *a, int dir)
+{
+    nh_ctl_t *c = a->ctl;
+    int r = a->prow;
+    switch (a->pfield) {
+    case 0: {   /* type */
+        int t = c->peq_type[r] + dir;
+        if (t < peq_type_min) t = peq_type_max;
+        if (t > peq_type_max) t = peq_type_min;
+        c->peq_type[r] = t;
+        c->peq_on[r] = 1;
+        set_status(a, "filter %d type %s", r + 1, peq_type_name[t]);
+    } break;
+    case 1: {   /* frequency, a tenth of an octave per step */
+        float f = c->peq_freq[r] * powf(2.f, dir * 0.1f);
+        if (f < 20.f) f = 20.f;
+        if (f > 20000.f) f = 20000.f;
+        c->peq_freq[r] = f;
+        c->peq_on[r] = 1;
+        set_status(a, "filter %d at %.0f Hz", r + 1, f);
+    } break;
+    case 2:
+        c->peq_gain[r] = fmaxf(-24.f, fminf(24.f, c->peq_gain[r] + dir * 0.5f));
+        c->peq_on[r] = 1;
+        set_status(a, "filter %d gain %+.1f dB", r + 1, c->peq_gain[r]);
+        break;
+    case 3:
+        c->peq_q[r] = fmaxf(0.1f, fminf(10.f, c->peq_q[r] + dir * 0.1f));
+        c->peq_on[r] = 1;
+        set_status(a, "filter %d Q %.2f", r + 1, c->peq_q[r]);
+        break;
+    default:
+        c->peq_on[r] ^= 1;
+        set_status(a, "filter %d %s", r + 1, c->peq_on[r] ? "enabled" : "bypassed");
+        break;
+    }
 }
 
 static void mic_toggle(app_t *a)
@@ -760,20 +862,39 @@ int main(int argc, char **argv)
         switch (k) {
         case 'q': g_quit = 1; break;
         case '\t':
-            a.page = a.page == TUI_PAGE_RENDER ? TUI_PAGE_MIC : TUI_PAGE_RENDER;
+            a.page = (a.page + 1) % TUI_PAGE_COUNT;
             break;
         case 'j':
             if (a.page == TUI_PAGE_MIC) a.mrow = (a.mrow + 1) % MROW_COUNT;
+            else if (a.page == TUI_PAGE_PEQ) a.prow = (a.prow + 1) % NH_MAX_BANDS;
             else a.row = (a.row + 1) % ROW_COUNT;
             break;
         case 'k':
             if (a.page == TUI_PAGE_MIC) a.mrow = (a.mrow + MROW_COUNT - 1) % MROW_COUNT;
+            else if (a.page == TUI_PAGE_PEQ) a.prow = (a.prow + NH_MAX_BANDS - 1) % NH_MAX_BANDS;
             else a.row = (a.row + ROW_COUNT - 1) % ROW_COUNT;
             break;
-        case 'h': if (a.page == TUI_PAGE_MIC) mic_adjust(&a, -1); else adjust(&a, -1); break;
-        case 'l': if (a.page == TUI_PAGE_MIC) mic_adjust(&a, +1); else adjust(&a, +1); break;
+        case 'h':
+            if (a.page == TUI_PAGE_MIC) mic_adjust(&a, -1);
+            else if (a.page == TUI_PAGE_PEQ) peq_adjust(&a, -1);
+            else adjust(&a, -1);
+            break;
+        case 'l':
+            if (a.page == TUI_PAGE_MIC) mic_adjust(&a, +1);
+            else if (a.page == TUI_PAGE_PEQ) peq_adjust(&a, +1);
+            else adjust(&a, +1);
+            break;
+        case 't':
+            if (a.page == TUI_PAGE_PEQ) {
+                a.pfield = (a.pfield + 1) % 5;
+                static const char *fn[5] = { "type", "frequency", "gain", "Q", "enabled" };
+                set_status(&a, "editing %s", fn[a.pfield]);
+            }
+            break;
         case ' ': case '\r': case '\n':
-            if (a.page == TUI_PAGE_MIC) mic_toggle(&a); else toggle(&a);
+            if (a.page == TUI_PAGE_MIC) mic_toggle(&a);
+            else if (a.page == TUI_PAGE_PEQ) peq_adjust(&a, 0);
+            else toggle(&a);
             break;
         case 'm': a.ctl->sw[NH_SW_MUTE] ^= 1;
                   set_status(&a, "%s", a.ctl->sw[NH_SW_MUTE] ? "muted" : "unmuted"); break;
