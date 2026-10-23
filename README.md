@@ -27,6 +27,9 @@ filter-chain 上，用原厂 .nsx 调音数据重建笔记本扬声器的处理�
 | 低音增强 | 随音量在 `FreqHzAtMaxVolume` 与 `FreqHzWhenThresholdReached` 之间滑动，增益按 `GainMaxVolumeThreshold` 缩放 | 参数取自 profile |
 | 扬声器保护 | 频域 18 段逐段衰减：帧长取块长两倍、sqrt-Hann、50% 重叠，段能量换成 dBFS 后与阈值表逐段比较，超阈值即衰减，快压慢放，声道联动可关 | 33 段阈值表与 profile 里的 18 个数值一一对应；段划分取 40 Hz 到 16 kHz 的对数分度，是估计值 |
 | 限制器 | 64 采样前瞻，立体声联动，天花板 -1 dBFS | 原版另有 clipper，此处保留 |
+| 立体声展宽 | 中侧处理，只提升带限的差信号（默认 200 Hz 到 8 kHz），单声道内容与低频不动 | 频带边界与原版参数同名，宽度为配置项 |
+| 音量提升 | 直接加到输出增益上，由限制器与钳位兜底 | `VolumeBoostState` / `VolumeBoostGainDB` |
+| 参数均衡 | 十个可配置双二阶，类型支持低通/高通/带通/陷波/全通/峰值/低架/高架 | `CorrectionParametricEqFilter1..10`，配置在文件里 |
 | 虚拟环绕 | 立体声先上混成 7.1（中置、侧、后、低频按系数抽取），再用原厂 HRIR 逐方位卷积到双耳；方位 30/30/0/110/110/150/150 度，5 度网格等功率插值 | 数据与原版同一套，上混矩阵为简化实现 |
 | 混响 | 未实现 | IR 由服务端下发，安装包里没有独立文件 |
 
@@ -71,6 +74,21 @@ wpctl set-default <id>
 
 降噪对应原版的 AmbientNR，参数名一一对应（Floor、Rate、OverFactor、SNR 与功率平均时间、
 WonderWallFactor、CompensationGainDB）。AEC 与 Beamforming 不在这条链里，属于另外的算法工作。
+
+## 参数均衡的配置
+
+十个滤波器写在配置文件里，`peq1` 到 `peq10`，格式是 `类型,频率,增益dB,Q`：
+
+```
+peq = 1
+peq1 = peak,3000,3,1.2
+peq2 = highshelf,8000,-2,0.7
+peq3 = hpf,40,0,0.707
+```
+
+类型可取 `lpf`、`hpf`、`bpf`、`notch`、`apf`、`peak`、`lowshelf`、`highshelf`，
+写到几条就生效几条，最多十条。面板里只给开关，编辑在文件里完成——这样导入耳机的
+校正曲线最直接。注意它与十段 EQ 是串联的，两者都会作用。
 
 ## 虚拟环绕
 

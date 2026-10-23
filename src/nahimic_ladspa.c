@@ -98,6 +98,12 @@ typedef struct {
     nh_spatial_t spatial;
     int spatial_ready;
     float a_spatial_angle;
+    nh_bq_t peq[10][2];
+    int peq_count;
+    float a_peq[10];
+    nh_bq_t widen_hp[2], widen_lp[2];
+    float a_widen_width;
+
     nh_drc_t drc;
     int drc_ready;
     nh_prot_t prot;
@@ -257,6 +263,8 @@ typedef struct {
     int comp_bands;
     int spatial_on;
     float spatial_angle;
+    int widen_on, vboost_on;
+    float widen_width, vboost_db;
     float comp_thr, comp_rate, comp_ref, comp_attack, comp_release;
     int have;
 } nh_params_t;
@@ -286,6 +294,10 @@ static void read_params(nh_inst_t *s, nh_params_t *p)
         p->comp_bands = s->ctl->comp_bands;
         p->spatial_on = s->ctl->sw[NH_SW_SPATIAL];
         p->spatial_angle = s->ctl->spatial_angle;
+        p->widen_on = s->ctl->sw[NH_SW_WIDEN];
+        p->widen_width = s->ctl->widen_width;
+        p->vboost_on = s->ctl->sw[NH_SW_VBOOST];
+        p->vboost_db = s->ctl->vboost_db;
         if (!p->sw[NH_SW_EQ]) p->preset = -2; /* forced flat */
         return;
     }
@@ -295,10 +307,10 @@ static void read_params(nh_inst_t *s, nh_params_t *p)
     for (int i = 0; i < NH_SW_COUNT; i++) {
         static const char *keys[NH_SW_COUNT] = { "bypass", "mute", "bass", "treble",
                                                  "voice", "eq", "drc", "protect", "limiter",
-                                                 "comp", "spatial" };
-        /* bypass and mute default to off, every enhancement defaults to on */
-        int def = (i == NH_SW_BYPASS || i == NH_SW_MUTE) ? 0 : 1;
-        p->sw[i] = nh_ini_get_int(&s->ini, keys[i], def);
+                                                 "comp", "spatial", "widen", "vboost", "peq" };
+        /* per switch defaults: the stream extras stay off until asked for */
+        static const int def_sw[NH_SW_COUNT] = { 0, 0, 1, 1, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0 };
+        p->sw[i] = nh_ini_get_int(&s->ini, keys[i], def_sw[i]);
     }
     p->preset = nh_ini_get_int(&s->ini, "eq_preset", -1);
     p->bass = mode_bass_db(p->mode, NULL, p->sw[NH_SW_BASS]);
@@ -315,6 +327,10 @@ static void read_params(nh_inst_t *s, nh_params_t *p)
     p->comp_bands = nh_ini_get_int(&s->ini, "comp_bands", 2);
     p->spatial_on = nh_ini_get_int(&s->ini, "spatial", 0);
     p->spatial_angle = nh_ini_get_float(&s->ini, "spatial_angle", 30.f);
+    p->widen_on = nh_ini_get_int(&s->ini, "widen", 0);
+    p->widen_width = nh_ini_get_float(&s->ini, "widen_width", 0.5f);
+    p->vboost_on = nh_ini_get_int(&s->ini, "vboost", 0);
+    p->vboost_db = nh_ini_get_float(&s->ini, "vboost_db", 6.f);
     p->in_gain = nh_ini_get_float(&s->ini, "in_gain_db", s->prof->dev->master_in_gain);
     p->out_gain = nh_ini_get_float(&s->ini, "out_gain_db", s->prof->dev->master_out_gain);
     p->volume = nh_ini_get_float(&s->ini, "volume", 1.f);
@@ -378,7 +394,10 @@ static void apply_params(nh_inst_t *s, const nh_params_t *p)
     }
 
     nh_ramp_set(&s->in_ramp, nh_db_to_lin(p->in_gain), 0.002f);
-    nh_ramp_set(&s->out_ramp, nh_db_to_lin(p->out_gain), 0.002f);
+    {
+        float out_db = p->out_gain + (p->vboost_on ? p->vboost_db : 0.f);
+        nh_ramp_set(&s->out_ramp, nh_db_to_lin(out_db), 0.002f);
+    }
 
     if (p->mode != s->a_mode) {
         s->drc_gr_db = 0.f;
@@ -401,6 +420,8 @@ static void process_hop(nh_inst_t *s)
     const int prot_on = p.sw[NH_SW_PROTECT] && s->prof->dev->atten_state;
     const int lim_on = p.sw[NH_SW_LIMITER] && s->prof->dev->limiter_state;
     const int comp_on = p.sw[NH_SW_COMP] && nahimic_modes[mode].comp_state > 0.5f;
+    const int peq_on = p.sw[NH_SW_PEQ];
+    const int widen_on = p.sw[NH_SW_WIDEN];
     if (getenv("NAHIMIC_DEBUG_COMP")) {
         static int once;
         if (!once) {
@@ -434,12 +455,33 @@ static void process_hop(nh_inst_t *s)
         s->a_bass_dyn = 0.f;
     }
 
-    /* 1. static chain: gains, shelves, EQ */
+    /* 1. static chain: gain, parametric correction, widening, shelves, EQ */
     for (int j = 0; j < n; j++) {
         float gl = nh_ramp_next(&s->in_ramp) * mute;
-        float gr = gl;
+        float xl = s->inb[0][j] * gl;
+        float xr = s->inb[1][j] * gl;
+
+        if (peq_on) {
+            for (int k = 0; k < s->peq_count; k++) {
+                xl = nh_bq_run(&s->peq[k][0], xl);
+                xr = nh_bq_run(&s->peq[k][1], xr);
+            }
+        }
+
+        if (widen_on) {
+            /* mid/side: only the band limited side signal is boosted, so mono
+             * content and the bass stay put */
+            float m = 0.5f * (xl + xr);
+            float sd = 0.5f * (xl - xr);
+            float band = nh_bq_run(&s->widen_hp[0], sd);
+            band = nh_bq_run(&s->widen_lp[0], band);
+            float sw = sd + p.widen_width * band;
+            xl = m + sw;
+            xr = m - sw;
+        }
+
         for (int ch = 0; ch < 2; ch++) {
-            float x = s->inb[ch][j] * (ch ? gr : gl);
+            float x = ch ? xr : xl;
             x = nh_bq_run(&s->bass[ch], x);
             x = nh_bq_run(&s->treble[ch], x);
             x = nh_bq_run(&s->voice[ch], x);
@@ -593,6 +635,39 @@ static void *nh_instantiate(const LADSPA_Descriptor *d, unsigned long fs)
             goto fail;
     }
     {
+        /* parametric correction EQ: peq1..peq10 = "type,freq,gain,q" */
+        s->peq_count = 0;
+        for (int i = 1; i <= 10; i++) {
+            char key[16];
+            snprintf(key, sizeof key, "peq%d", i);
+            const char *spec = nh_ini_get(&s->ini, key, NULL);
+            if (!spec || !*spec) continue;
+            char type[24] = "";
+            float freq = 0.f, gain = 0.f, q = 1.f;
+            if (sscanf(spec, "%23[^,],%f,%f,%f", type, &freq, &gain, &q) < 3) continue;
+            int t = BQ_PEAK;
+            if (!strcmp(type, "lpf")) t = BQ_LPF;
+            else if (!strcmp(type, "hpf")) t = BQ_HPF;
+            else if (!strcmp(type, "bpf")) t = BQ_BPF_PEAK;
+            else if (!strcmp(type, "notch")) t = BQ_NOTCH;
+            else if (!strcmp(type, "apf")) t = BQ_APF;
+            else if (!strcmp(type, "lowshelf")) t = BQ_LOWSHELF;
+            else if (!strcmp(type, "highshelf")) t = BQ_HIGHSHELF;
+            int idx = s->peq_count++;
+            for (int ch = 0; ch < 2; ch++)
+                s->peq[idx][ch].c = nh_bq_design(t, freq, q, gain, 1.0, s->fs);
+            s->a_peq[idx] = 1e9f;
+        }
+        /* widening works on the side signal between these corners */
+        float wlo = nh_ini_get_float(&s->ini, "widen_low_hz", 200.f);
+        float whi = nh_ini_get_float(&s->ini, "widen_high_hz", 8000.f);
+        for (int ch = 0; ch < 2; ch++) {
+            s->widen_hp[ch].c = nh_bq_design(BQ_HPF, wlo, 0.7071, 0, 1, s->fs);
+            s->widen_lp[ch].c = nh_bq_design(BQ_LPF, whi, 0.7071, 0, 1, s->fs);
+        }
+    }
+
+    {
         /* the HRTF set: env override, then the installed path, then the repo */
         const char *hrir_path = getenv("NAHIMIC_HRIR");
         char fallback[512];
@@ -716,6 +791,9 @@ static void nh_activate(LADSPA_Handle h)
         for (int b = 0; b < NH_MAX_BANDS; b++) nh_bq_reset(&s->eq[b][ch]);
 
         nh_bq_reset(&s->bass_dyn[ch]);
+        nh_bq_reset(&s->widen_hp[ch]);
+        nh_bq_reset(&s->widen_lp[ch]);
+        for (int k = 0; k < 10; k++) nh_bq_reset(&s->peq[k][ch]);
     }
     if (s->comp_ready) nh_mbcomp_reset(&s->comp);
     if (s->prot_ready) nh_prot_reset(&s->prot);

@@ -40,6 +40,9 @@ enum {
     NH_SW_LIMITER,
     NH_SW_COMP,        /* multiband compressor (stream stage) */
     NH_SW_SPATIAL,     /* upmix + binaural placement */
+    NH_SW_WIDEN,       /* stereo widening */
+    NH_SW_VBOOST,      /* volume boost */
+    NH_SW_PEQ,         /* parametric correction EQ */
     NH_SW_COUNT
 };
 
@@ -61,6 +64,8 @@ typedef struct {
     float volume;                       /* 0..1, sink volume for bass enhancement */
     int32_t comp_bands;                 /* 2..5, defaults to 2 like the profiles */
     float spatial_angle;                /* virtual speaker angle in degrees */
+    float widen_width;                  /* 0..1, side boost for stereo widening */
+    float vboost_db;                    /* volume boost in dB */
 
     /* ---- written by the plugin, read by the TUI ---- */
     volatile int32_t alive;
@@ -100,6 +105,8 @@ static inline void nh_ctl_defaults(nh_ctl_t *c)
     c->volume = 1.0f;
     c->comp_bands = 2;
     c->spatial_angle = 30.f;
+    c->widen_width = 0.5f;
+    c->vboost_db = 6.f;
 }
 
 /* Lock-free-ish snapshot helpers. A torn read is possible in theory but the

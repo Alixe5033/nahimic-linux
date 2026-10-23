@@ -137,10 +137,10 @@ here = sys.argv[1]
 d = tempfile.mkdtemp()
 os.makedirs(d + "/nahimic-linux")
 src = os.path.join(d, "left.wav")
-w = wave.open(src, "wb"); w.setnchannels(2); w.setsampwidth(4); w.setframerate(48000)
+w = wave.open(src, "wb"); w.setnchannels(2); w.setsampwidth(2); w.setframerate(48000)
 fr = bytearray()
 for i in range(48000 * 2):
-    fr += struct.pack("<ff", 0.2 * math.sin(2 * math.pi * 500 * i / 48000), 0.0)
+    fr += struct.pack("<hh", int(32767 * 0.2 * math.sin(2 * math.pi * 500 * i / 48000)), 0)
 w.writeframes(bytes(fr)); w.close()
 
 def render(spatial):
@@ -153,7 +153,7 @@ def render(spatial):
     subprocess.run([os.path.join(here, "offline-test"), "--so", os.path.join(here, "nahimic_ladspa.so"),
                     "--in", src, "--out", out], env=env, check=True, stdout=subprocess.DEVNULL)
     b = open(out, "rb").read(); i = b.find(b"data"); n = (len(b) - i - 8) // 4
-    x = struct.unpack("<%df" % n, b[i + 8:i + 8 + 4 * n])
+    x = struct.unpack("<%df" % n, b[i + 8:i + 8 + 4 * n])   # the plugin writes float32
     l, r = x[0::2], x[1::2]
     rms = lambda v: math.sqrt(sum(a * a for a in v) / len(v))
     return rms(l), rms(r)
@@ -165,6 +165,72 @@ if r0 < 1e-6 and r1 > 0.02 and l1 > 0.02:
     print("PASS: a hard left source bleeds into the right ear only when virtualising")
 else:
     print("FAIL: virtual surround did not place the source"); sys.exit(1)
+PY
+
+echo
+echo "== test 2e: stereo widening, volume boost and parametric EQ =="
+python3 - "$HERE" <<'PY' || fail=1
+import math, os, struct, subprocess, sys, tempfile, wave
+here = sys.argv[1]
+d = tempfile.mkdtemp(); os.makedirs(d + "/nahimic-linux")
+
+def render(sample, **kw):
+    cfg = {"mode": "0", "bass": "0", "treble": "0", "voice": "0", "eq": "0", "drc": "0",
+           "protect": "0", "limiter": "0", "comp": "0", "spatial": "0",
+           "widen": "0", "vboost": "0", "peq": "0", "eq_preset": "-1"}
+    cfg.update(kw)
+    open(d + "/nahimic-linux/config.ini", "w").write("\n".join("=" .join([k, str(v)]) for k, v in cfg.items()))
+    env = dict(os.environ); env["XDG_CONFIG_HOME"] = d; env["NAHIMIC_CTL_PATH"] = d + "/ctl.shm"
+    out = d + "/o.wav"
+    subprocess.run([os.path.join(here, "offline-test"), "--so", os.path.join(here, "nahimic_ladspa.so"),
+                    "--in", sample, "--out", out], env=env, check=True, stdout=subprocess.DEVNULL)
+    b = open(out, "rb").read(); i = b.find(b"data"); n = (len(b) - i - 8) // 4
+    x = struct.unpack("<%df" % n, b[i + 8:i + 8 + 4 * n])
+    return x[0::2], x[1::2]
+
+def mk(path, fn):
+    w = wave.open(path, "wb"); w.setnchannels(2); w.setsampwidth(2); w.setframerate(48000)
+    fr = bytearray()
+    for i in range(48000 * 2):
+        l, r = fn(i)
+        fr += struct.pack("<hh", int(32767 * l), int(32767 * r))
+    w.writeframes(bytes(fr)); w.close(); return path
+
+def rms(v):
+    return math.sqrt(sum(a * a for a in v) / len(v))
+
+mono = mk(d + "/mono.wav", lambda i: (0.2 * math.sin(2 * math.pi * 1000 * i / 48000),) * 2)
+tone1k = mk(d + "/t1k.wav", lambda i: (0.2 * math.sin(2 * math.pi * 1000 * i / 48000),) * 2)
+
+# widening must not touch a mono signal
+l0, r0 = render(mono)
+l1, r1 = render(mono, widen="1")
+diff = max(abs(a - b) for a, b in zip(l0[24000:], l1[24000:]))
+print("   widening on mono: max sample difference %.2e" % diff)
+if diff < 1e-6:
+    print("PASS: widening leaves a mono signal untouched")
+else:
+    print("FAIL: widening altered a mono signal"); sys.exit(1)
+
+# volume boost raises the level
+base = rms(render(tone1k)[0][24000:])
+boost = rms(render(tone1k, vboost="1", vboost_db="6")[0][24000:])
+gain_db = 20 * math.log10(boost / base)
+print("   volume boost: %+.2f dB" % gain_db)
+if 4.5 < gain_db < 7.5:
+    print("PASS: volume boost adds the configured gain")
+else:
+    print("FAIL: volume boost wrong (%.2f dB)" % gain_db); sys.exit(1)
+
+# parametric EQ: a +6 dB peak at 1 kHz
+peq_off = rms(render(tone1k)[0][24000:])
+peq_on = rms(render(tone1k, peq="1", peq1="peak,1000,6,1")[0][24000:])
+eq_db = 20 * math.log10(peq_on / peq_off)
+print("   parametric EQ +6 dB at 1 kHz: measured %+.2f dB" % eq_db)
+if 4.0 < eq_db < 8.0:
+    print("PASS: parametric EQ applies the configured filter")
+else:
+    print("FAIL: parametric EQ wrong (%.2f dB)" % eq_db); sys.exit(1)
 PY
 
 echo
