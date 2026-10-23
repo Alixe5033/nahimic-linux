@@ -6,7 +6,7 @@
 #   3. the CPU cost must stay well inside the realtime budget
 #
 # The reference numbers in check_fir.py come from a direct DFT of the taps as
-# stored in 1D053005_1D053005C5500100_Speakers.nsx, computed independently of
+# stored in the profile's .nsx, computed independently of
 # this implementation.
 set -u
 HERE="$(cd "$(dirname "$0")/.." && pwd)"
@@ -157,6 +157,13 @@ def render(spatial):
     l, r = x[0::2], x[1::2]
     rms = lambda v: math.sqrt(sum(a * a for a in v) / len(v))
     return rms(l), rms(r)
+
+import glob
+have_hrir = bool(glob.glob(os.path.expanduser("~/.local/share/nahimic-linux/hrir/*.bin"))) or \
+            bool(glob.glob(os.path.join(here, "data/hrir/*.bin")))
+if not have_hrir:
+    print("   skip: no HRIR set present (run make hrir and install.sh)")
+    sys.exit(0)
 
 l0, r0 = render(0)
 l1, r1 = render(1)

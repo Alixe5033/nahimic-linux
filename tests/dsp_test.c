@@ -365,7 +365,9 @@ static void test_spatial(void)
 {
     nh_hrir_t hrir;
     if (nh_hrir_load(&hrir, "data/hrir/listen1048.bin") != 0) {
-        check("hrtf set loads (run make hrir first)", 0, "missing data/hrir/listen1048.bin");
+        /* the blob is derived from the vendor data and is not in the repository */
+        printf("  %-52s skip   (no data/hrir/listen1048.bin, run make hrir)\n",
+               "binaural placement");
         return;
     }
     char d0[96];

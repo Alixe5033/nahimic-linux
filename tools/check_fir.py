@@ -1,26 +1,46 @@
 #!/usr/bin/env python3
-"""Compare the measured chain response against a direct DFT of the .nsx taps.
+"""Compare the measured chain response against the device FIR of the profile.
 
-Usage: check_fir.py probe.tsv
+Usage: check_fir.py probe.tsv [expected.txt]
 
-The expected values are the magnitude of the 2048 tap device optimisation
-filter at the probe frequencies, computed straight from
-kSet_DeviceOptimizationFilterFL of 1D053005_1D053005C5500100_Speakers.nsx.
-They are hard coded so this test does not depend on the analysis scripts.
+expected.txt is written by tools/gen_profiles.py (tests/fir_expected.txt) and
+holds the magnitude of the 2048 tap optimisation filter at the probe
+frequencies, computed straight from the .nsx taps. Keeping it generated means
+the regression follows whatever profile the build was made with.
 """
+import os
 import sys
 
-EXPECTED = {
-    20: -18.02, 50: -2.13, 100: 2.43, 200: 3.68, 400: 3.84, 800: -2.98,
-    1000: -0.36, 2000: -1.09, 4000: -1.43, 8000: 3.67, 16000: 6.04, 20000: 3.57,
-}
 TOLERANCE_DB = 0.35
+HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))   # repo root
+
+
+def load_expected(path):
+    table = {}
+    if not os.path.exists(path):
+        return table
+    for line in open(path, encoding="utf-8"):
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        parts = line.split()
+        if len(parts) != 2:
+            continue
+        table[int(float(parts[0]))] = float(parts[1])
+    return table
 
 
 def main():
-    if len(sys.argv) != 2:
-        print("usage: check_fir.py probe.tsv")
+    if len(sys.argv) not in (2, 3):
+        print("usage: check_fir.py probe.tsv [expected.txt]")
         return 2
+    exp_path = sys.argv[2] if len(sys.argv) == 3 else os.path.join(HERE, "tests", "fir_expected.txt")
+    expected = load_expected(exp_path)
+    if not expected:
+        print("note: no %s, the chain is expected to be flat" % exp_path)
+        expected = {20: 0.0, 50: 0.0, 100: 0.0, 200: 0.0, 400: 0.0, 800: 0.0,
+                    1000: 0.0, 2000: 0.0, 4000: 0.0, 8000: 0.0, 16000: 0.0, 20000: 0.0}
+
     rows = []
     for line in open(sys.argv[1], encoding="utf-8"):
         parts = line.strip().split("\t")
@@ -38,7 +58,7 @@ def main():
     bad = 0
     print("   freq      measured    reference    delta")
     for freq, gain in rows:
-        ref = EXPECTED.get(freq)
+        ref = expected.get(freq)
         if ref is None:
             continue
         delta = gain - ref
@@ -48,9 +68,9 @@ def main():
         print("%7d Hz %9.2f dB %9.2f dB %+8.2f dB%s" % (freq, gain, ref, delta, mark))
 
     if bad:
-        print("FAIL: %d of %d points outside %.2f dB" % (bad, len(EXPECTED), TOLERANCE_DB))
+        print("FAIL: %d of %d points outside %.2f dB" % (bad, len(expected), TOLERANCE_DB))
         return 1
-    print("PASS: measured response matches the reference taps within %.2f dB" % TOLERANCE_DB)
+    print("PASS: measured response matches the profile's taps within %.2f dB" % TOLERANCE_DB)
     return 0
 
 

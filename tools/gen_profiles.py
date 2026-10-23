@@ -2,7 +2,7 @@
 """Generate src/profiles.h from the Nahimic .nsx tuning database.
 
 Inputs (extracted from the driver package):
-  --device   Devices/1D053005_1D053005C5500100_Speakers.nsx
+  --device   Devices/<SUBSYS>_<SMBIOS>_<FormFactor>.nsx
   --profiles AudioProfiles directory
   --presets  Settings/v1/EQPresets directory (from the Nahimic3 appx)
 
@@ -60,6 +60,21 @@ def emit_floats(out, name, values, per_line=8):
         chunk = ", ".join(flit(v) for v in values[i:i + per_line])
         out.write("    %s,\n" % chunk)
     out.write("};\n\n")
+
+
+PROBE_HZ = [20, 50, 100, 200, 400, 800, 1000, 2000, 4000, 8000, 16000, 20000]
+
+
+def fir_response(taps, fs=48000.0):
+    """Magnitude of the taps at the probe frequencies, in dB."""
+    import cmath
+    import math
+    out = []
+    for f in PROBE_HZ:
+        w = 2.0 * math.pi * f / fs
+        z = sum(v * cmath.exp(-1j * w * i) for i, v in enumerate(taps))
+        out.append((f, 20.0 * math.log10(max(abs(z), 1e-9))))
+    return out
 
 
 def main():
@@ -201,7 +216,18 @@ def main():
             out.write("    { \"%s\", \"%s\", { %s } },\n" % (mode, name, ", ".join(flit(g) for g in gains)))
         out.write("};\n\n#endif\n")
 
+    # the regression reads this instead of hard coding one machine's curve
+    exp_path = os.path.join(os.path.dirname(args.out) or ".", "..", "tests", "fir_expected.txt")
+    exp_path = os.path.normpath(exp_path)
+    os.makedirs(os.path.dirname(exp_path), exist_ok=True)
+    with open(exp_path, "w", encoding="utf-8") as fh:
+        fh.write("# device FIR magnitude at the probe frequencies, written by gen_profiles.py\n")
+        fh.write("# device %s, use_fir %d\n" % (hwid, dev["use_fir"]))
+        for f, db in fir_response(fir_l):
+            fh.write("%d %.4f\n" % (f, db))
+
     print("wrote %s: fir=%d taps, presets=%d, device=%s" % (args.out, len(fir_l), len(presets), hwid))
+    print("wrote %s" % exp_path)
 
 
 if __name__ == "__main__":

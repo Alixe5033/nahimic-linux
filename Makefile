@@ -27,15 +27,23 @@ ctl-dump: tools/ctl-dump.c src/ctl.h
 nahimic-tui: tui/nahimic-tui.c src/ini.c src/ini.h src/ctl.h
 	$(CC) $(CFLAGS) -fvisibility=default -o $@ tui/nahimic-tui.c src/ini.c $(LDLIBS)
 
-HRTF_DIR ?= $(HOME)/Code/reverse/nahimic/appx/Assets/HRTF
+# point these at the vendor files you extracted from your own installation:
+#   PROFILES / PRESETS / DEVICE  for the tuning data, HRTF_DIR for the HRTF sets.
+HRTF_DIR ?= vendor/Assets/HRTF
 
 hrir:
+	@test -d "$(HRTF_DIR)" || { \
+	  echo "HRTF_DIR is not set: point it at the Assets/HRTF folder of the Nahimic app package"; \
+	  exit 1; }
 	mkdir -p data/hrir
 	for s in 1008 1013 1022 1032 1048; do \
 	  python3 tools/hrir_import.py "$(HRTF_DIR)/Binaural_medium_LISTEN$${s}_48000.hex" data/hrir/listen$$s.bin; \
 	done
 
 profiles:
+	@test -n "$(DEVICE)" -a -n "$(PROFILES)" -a -n "$(PRESETS)" || { \
+	  echo "set DEVICE, PROFILES and PRESETS to the extracted .nsx files and EQ presets"; \
+	  exit 1; }
 	python3 tools/gen_profiles.py \
 	  --device "$(DEVICE)" \
 	  --profiles "$(PROFILES)" \
