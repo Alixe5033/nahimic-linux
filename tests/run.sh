@@ -234,6 +234,44 @@ else:
 PY
 
 echo
+echo "== test 2f: equalizer faders via the config file =="
+python3 - "$HERE" <<'PY' || fail=1
+import math, os, struct, subprocess, sys, tempfile, wave
+here = sys.argv[1]
+d = tempfile.mkdtemp(); os.makedirs(d + "/nahimic-linux")
+w = wave.open(d + "/t.wav", "wb"); w.setnchannels(2); w.setsampwidth(2); w.setframerate(48000)
+fr = bytearray()
+for i in range(48000 * 2):
+    v = int(32767 * 0.2 * math.sin(2 * math.pi * 1000 * i / 48000))
+    fr += struct.pack("<hh", v, v)
+w.writeframes(bytes(fr)); w.close()
+
+def render(**kw):
+    cfg = {"mode": "0", "bass": "0", "treble": "0", "voice": "0", "eq": "1", "drc": "0",
+           "protect": "0", "limiter": "0", "comp": "0", "spatial": "0", "widen": "0",
+           "vboost": "0", "peq": "0", "eq_preset": "-1"}
+    cfg.update(kw)
+    base = tempfile.mkdtemp(); os.makedirs(base + "/nahimic-linux")
+    open(base + "/nahimic-linux/config.ini", "w").write("\n".join("%s = %s" % kv for kv in cfg.items()))
+    env = dict(os.environ); env["XDG_CONFIG_HOME"] = base; env["NAHIMIC_CTL_PATH"] = base + "/c.shm"
+    out = base + "/o.wav"
+    subprocess.run([os.path.join(here, "offline-test"), "--so", os.path.join(here, "nahimic_ladspa.so"),
+                    "--in", d + "/t.wav", "--out", out], env=env, check=True, stdout=subprocess.DEVNULL)
+    b = open(out, "rb").read(); i = b.find(b"data"); n = (len(b) - i - 8) // 4
+    x = struct.unpack("<%df" % n, b[i + 8:i + 8 + 4 * n])[0::2]
+    return math.sqrt(sum(a * a for a in x) / len(x))
+
+flat = render()
+boost = render(eq_band5="6")
+gain = 20 * math.log10(boost / flat)
+print("   1 kHz band fader at +6 dB: measured %+.2f dB" % gain)
+if 4.5 < gain < 6.5:
+    print("PASS: the equalizer fader reaches the chain from the config file")
+else:
+    print("FAIL: fader gain wrong (%.2f dB)" % gain); sys.exit(1)
+PY
+
+echo
 echo "== test 3: PipeWire configuration sanity =="
 if grep -q "nahimic_apo4_chain" data/50-nahimic.conf && grep -q "@PLUGIN@" data/50-nahimic.conf; then
     echo "PASS: filter-chain fragment references the LADSPA label and the plugin path placeholder"

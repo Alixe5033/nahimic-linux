@@ -82,8 +82,9 @@ static const char *row_label[ROW_COUNT] = {
 
 #define TUI_PAGE_RENDER 0
 #define TUI_PAGE_MIC 1
-#define TUI_PAGE_PEQ 2
-#define TUI_PAGE_COUNT 3
+#define TUI_PAGE_EQ 2
+#define TUI_PAGE_PEQ 3
+#define TUI_PAGE_COUNT 4
 
 /* indexed by the filter type value used in the control block */
 static const char *peq_type_name[10] = { "?", "lpf", "hpf", "bpfs", "bpf",
@@ -117,6 +118,8 @@ typedef struct {
     int mrow;
     int prow;
     int pfield;
+    int eqband;
+    float eq_shown[NH_MAX_BANDS];   /* what the faders currently display */
     int row;
     nh_ini_t ini;
     const char *cfg_path;
@@ -128,6 +131,15 @@ typedef struct {
     char status[128];
     time_t status_until;
 } app_t;
+
+static void eq_current(app_t *a, float *dst);
+static void eq_adjust(app_t *a, int dir);
+static void peq_adjust(app_t *a, int dir);
+static void mic_adjust(app_t *a, int dir);
+static void mic_toggle(app_t *a);
+static void adjust(app_t *a, int dir);
+static void toggle(app_t *a);
+static void cycle_preset(app_t *a, int dir);
 
 static void set_status(app_t *a, const char *fmt, ...)
 {
@@ -409,6 +421,52 @@ static void draw(app_t *a)
                   c->meter_gr_db, c->meter_prot_db, a->sink_volume * 100.f);
     }
 
+    if (a->page == TUI_PAGE_EQ) {
+        float g[NH_MAX_BANDS];
+        eq_current(a, g);
+        o += snprintf(buf + o, sizeof buf - o,
+                      "\n\033[1m Equalizer\033[0m   %s   %s\n\n",
+                      c->sw[NH_SW_EQ] ? "on" : "off",
+                      c->eq_preset >= 0 && c->eq_preset < c->num_presets
+                          ? c->preset_name[c->eq_preset] : "custom");
+        /* nine rows per fader: +12 at the top, -12 at the bottom, 3 dB a row */
+        for (int row = 0; row < 9; row++) {
+            float level = 12.f - 3.f * (float)row;
+            o += snprintf(buf + o, sizeof buf - o, " %+4.0f ", level);
+            for (int b = 0; b < NH_MAX_BANDS; b++) {
+                const char *bar = (b == a->eqband) ? "\033[7m" : "";
+                const char *bare = (b == a->eqband) ? "\033[0m" : "";
+                const char *cell = "     ";
+                if (fabsf(g[b] - level) <= 1.6f) cell = "  #  ";         /* the knob */
+                else if (g[b] > 0.f && level > 0.f && level < g[b]) cell = "  |  ";
+                else if (g[b] < 0.f && level < 0.f && level > g[b]) cell = "  |  ";
+                o += snprintf(buf + o, sizeof buf - o, "%s%s%s ", bar, cell, bare);
+            }
+            o += snprintf(buf + o, sizeof buf - o, "\n");
+        }
+        o += snprintf(buf + o, sizeof buf - o, "  0dB ");
+        for (int b = 0; b < NH_MAX_BANDS; b++) {
+            char hz[8];
+            float f = nahimic_eq_band_hz[b];
+            if (f >= 1000.f) snprintf(hz, sizeof hz, "%5.0fk", f / 1000.f);
+            else snprintf(hz, sizeof hz, "%5.0f", f);
+            o += snprintf(buf + o, sizeof buf - o, " %s%s%s",
+                          (b == a->eqband) ? "\033[7m" : "", hz,
+                          (b == a->eqband) ? "\033[0m" : "");
+        }
+        o += snprintf(buf + o, sizeof buf - o, "\n      ");
+        for (int b = 0; b < NH_MAX_BANDS; b++) {
+            char cell[8];
+            snprintf(cell, sizeof cell, "%+5.1f", g[b]);
+            o += snprintf(buf + o, sizeof buf - o, " %s%s%s",
+                          (b == a->eqband) ? "\033[7m" : "", cell,
+                          (b == a->eqband) ? "\033[0m" : "");
+        }
+        o += snprintf(buf + o, sizeof buf - o,
+                      "\n\n\033[2m left/right: band   up/down: gain   p: preset   "
+                      "space: eq on/off   tab: next page   s: save   q: quit\033[0m\n");
+    }
+
     if (a->page == TUI_PAGE_PEQ) {
         static const char *field_name[5] = { "type", "frequency", "gain", "Q", "enabled" };
         o += snprintf(buf + o, sizeof buf - o,
@@ -485,7 +543,7 @@ static void draw(app_t *a)
     else
         o += snprintf(buf + o, sizeof buf - o, "\n\n");
 
-    if (a->page != TUI_PAGE_PEQ)
+    if (a->page != TUI_PAGE_PEQ && a->page != TUI_PAGE_EQ)
         o += snprintf(buf + o, sizeof buf - o,
                       a->page == TUI_PAGE_MIC
                       ? "\033[2m tab: next page   i: route the system input here   up/down select   "
@@ -528,6 +586,41 @@ static void preset_for_mode(app_t *a)
         c->preset_mode[c->eq_preset] == c->mode)
         return;
     c->eq_preset = NH_PRESET_CUSTOM;
+}
+
+/* the ten band gains currently in force: the preset when one is selected,
+ * otherwise the custom values */
+static void eq_current(app_t *a, float *dst)
+{
+    nh_ctl_t *c = a->ctl;
+    if (c->eq_preset >= 0 && c->eq_preset < c->num_presets) {
+        for (int i = 0; i < NH_MAX_BANDS; i++) dst[i] = c->preset_gain[c->eq_preset][i];
+    } else {
+        for (int i = 0; i < NH_MAX_BANDS; i++) dst[i] = c->eq_custom[i];
+    }
+}
+
+/* moving a fader drops out of the preset and onto the custom set */
+static void eq_enter_custom(app_t *a)
+{
+    nh_ctl_t *c = a->ctl;
+    if (c->eq_preset >= 0) {
+        float shown[NH_MAX_BANDS];
+        eq_current(a, shown);
+        for (int i = 0; i < NH_MAX_BANDS; i++) c->eq_custom[i] = shown[i];
+        c->eq_preset = NH_PRESET_CUSTOM;
+    }
+}
+
+static void eq_adjust(app_t *a, int dir)
+{
+    nh_ctl_t *c = a->ctl;
+    eq_enter_custom(a);
+    int b = a->eqband;
+    c->eq_custom[b] = fmaxf(-12.f, fminf(12.f, c->eq_custom[b] + dir * 0.5f));
+    if (!c->sw[NH_SW_EQ]) c->sw[NH_SW_EQ] = 1;
+    set_status(a, "%s band %+.1f dB", nahimic_eq_band_hz[b] >= 1000.f ? "kHz" : "Hz",
+               c->eq_custom[b]);
 }
 
 static void peq_adjust(app_t *a, int dir)
@@ -866,21 +959,25 @@ int main(int argc, char **argv)
             break;
         case 'j':
             if (a.page == TUI_PAGE_MIC) a.mrow = (a.mrow + 1) % MROW_COUNT;
+            else if (a.page == TUI_PAGE_EQ) eq_adjust(&a, +1);
             else if (a.page == TUI_PAGE_PEQ) a.prow = (a.prow + 1) % NH_MAX_BANDS;
             else a.row = (a.row + 1) % ROW_COUNT;
             break;
         case 'k':
             if (a.page == TUI_PAGE_MIC) a.mrow = (a.mrow + MROW_COUNT - 1) % MROW_COUNT;
+            else if (a.page == TUI_PAGE_EQ) eq_adjust(&a, -1);
             else if (a.page == TUI_PAGE_PEQ) a.prow = (a.prow + NH_MAX_BANDS - 1) % NH_MAX_BANDS;
             else a.row = (a.row + ROW_COUNT - 1) % ROW_COUNT;
             break;
         case 'h':
             if (a.page == TUI_PAGE_MIC) mic_adjust(&a, -1);
+            else if (a.page == TUI_PAGE_EQ) a.eqband = (a.eqband + NH_MAX_BANDS - 1) % NH_MAX_BANDS;
             else if (a.page == TUI_PAGE_PEQ) peq_adjust(&a, -1);
             else adjust(&a, -1);
             break;
         case 'l':
             if (a.page == TUI_PAGE_MIC) mic_adjust(&a, +1);
+            else if (a.page == TUI_PAGE_EQ) a.eqband = (a.eqband + 1) % NH_MAX_BANDS;
             else if (a.page == TUI_PAGE_PEQ) peq_adjust(&a, +1);
             else adjust(&a, +1);
             break;
@@ -894,11 +991,17 @@ int main(int argc, char **argv)
         case ' ': case '\r': case '\n':
             if (a.page == TUI_PAGE_MIC) mic_toggle(&a);
             else if (a.page == TUI_PAGE_PEQ) peq_adjust(&a, 0);
-            else toggle(&a);
+            else if (a.page == TUI_PAGE_EQ) {
+                a.ctl->sw[NH_SW_EQ] ^= 1;
+                set_status(&a, "equalizer %s", a.ctl->sw[NH_SW_EQ] ? "on" : "off");
+            } else toggle(&a);
             break;
         case 'm': a.ctl->sw[NH_SW_MUTE] ^= 1;
                   set_status(&a, "%s", a.ctl->sw[NH_SW_MUTE] ? "muted" : "unmuted"); break;
-        case 'p': cycle_preset(&a, +1); break;
+        case 'p':
+            if (a.page == TUI_PAGE_EQ) { cycle_preset(&a, +1); }
+            else cycle_preset(&a, +1);
+            break;
         case 'P': cycle_preset(&a, -1); break;
         case 's': save_ini(&a); break;
         case '1': case '2': case '3': case '4':

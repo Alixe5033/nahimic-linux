@@ -151,6 +151,22 @@ typedef struct {
 
 /* --------------------------------------------------------------- helpers */
 
+typedef struct {
+    int mode, sw[NH_SW_COUNT], preset;
+    float bass, treble, voice, in_gain, out_gain, volume;
+    float eq_custom[NH_MAX_BANDS];
+    int comp_bands;
+    int spatial_on;
+    float spatial_angle;
+    int widen_on, vboost_on;
+    int peq_n, peq_type[10], peq_on_slot[10];
+    float peq_freq[10], peq_gain[10], peq_q[10];
+    float widen_width, vboost_db;
+    float comp_thr, comp_rate, comp_ref, comp_attack, comp_release;
+    int have;
+} nh_params_t;
+
+
 static float mode_bass_db(int mode, const nh_ctl_t *c, int sw_on)
 {
     if (!sw_on) return 0.f;
@@ -175,16 +191,16 @@ static float mode_voice_db(int mode, const nh_ctl_t *c, int sw_on)
     return base + (c ? c->voice_gain_db : 0.f);
 }
 
-static void eq_target_db(nh_inst_t *s, const nh_ctl_t *c, float *dst)
+static void eq_target_db(nh_inst_t *s, const nh_params_t *p, float *dst)
 {
     (void)s;
-    if (c && c->eq_preset >= 0 && c->eq_preset < NAHIMIC_NUM_PRESETS) {
+    if (p->preset >= 0 && p->preset < NAHIMIC_NUM_PRESETS) {
         for (int i = 0; i < NAHIMIC_NUM_EQ_BANDS; i++)
-            dst[i] = nahimic_presets[c->eq_preset].gain_db[i];
+            dst[i] = nahimic_presets[p->preset].gain_db[i];
         return;
     }
     for (int i = 0; i < NAHIMIC_NUM_EQ_BANDS; i++)
-        dst[i] = c ? c->eq_custom[i] : 0.f;
+        dst[i] = p->eq_custom[i];
 }
 
 static void set_shelf(nh_bq_t *bq, int type, double freq, double gain_db, double s, double fs)
@@ -258,19 +274,6 @@ static void ctl_maybe_reopen(nh_inst_t *s)
 
 /* ------------------------------------------------------------- parameters */
 
-typedef struct {
-    int mode, sw[NH_SW_COUNT], preset;
-    float bass, treble, voice, in_gain, out_gain, volume;
-    int comp_bands;
-    int spatial_on;
-    float spatial_angle;
-    int widen_on, vboost_on;
-    int peq_n, peq_type[10], peq_on_slot[10];
-    float peq_freq[10], peq_gain[10], peq_q[10];
-    float widen_width, vboost_db;
-    float comp_thr, comp_rate, comp_ref, comp_attack, comp_release;
-    int have;
-} nh_params_t;
 
 static void read_params(nh_inst_t *s, nh_params_t *p)
 {
@@ -280,6 +283,7 @@ static void read_params(nh_inst_t *s, nh_params_t *p)
         p->mode = s->ctl->mode;
         for (int i = 0; i < NH_SW_COUNT; i++) p->sw[i] = s->ctl->sw[i];
         p->preset = s->ctl->eq_preset;
+        for (int i = 0; i < NH_MAX_BANDS; i++) p->eq_custom[i] = s->ctl->eq_custom[i];
         p->bass = mode_bass_db(p->mode, s->ctl, p->sw[NH_SW_BASS]);
         p->treble = mode_treble_db(p->mode, s->ctl, p->sw[NH_SW_TREBLE]);
         p->voice = mode_voice_db(p->mode, s->ctl, p->sw[NH_SW_VOICE]);
@@ -324,6 +328,11 @@ static void read_params(nh_inst_t *s, nh_params_t *p)
         p->sw[i] = nh_ini_get_int(&s->ini, keys[i], def_sw[i]);
     }
     p->preset = nh_ini_get_int(&s->ini, "eq_preset", -1);
+    for (int i = 0; i < NH_MAX_BANDS; i++) {
+        char key[16];
+        snprintf(key, sizeof key, "eq_band%d", i);
+        p->eq_custom[i] = nh_ini_get_float(&s->ini, key, 0.f);
+    }
     p->bass = mode_bass_db(p->mode, NULL, p->sw[NH_SW_BASS]);
     p->treble = mode_treble_db(p->mode, NULL, p->sw[NH_SW_TREBLE]);
     p->voice = mode_voice_db(p->mode, NULL, p->sw[NH_SW_VOICE]);
@@ -399,7 +408,7 @@ static void apply_params(nh_inst_t *s, const nh_params_t *p)
     }
 
     float eq_db[NH_MAX_BANDS];
-    eq_target_db(s, s->ctl, eq_db);
+    eq_target_db(s, p, eq_db);
     if (p->preset == -2) memset(eq_db, 0, sizeof eq_db);
     for (int b = 0; b < NAHIMIC_NUM_EQ_BANDS; b++) {
         if (eq_db[b] != s->a_eq[b]) {

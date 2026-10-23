@@ -75,9 +75,26 @@ wpctl set-default <id>
 降噪对应原版的 AmbientNR，参数名一一对应（Floor、Rate、OverFactor、SNR 与功率平均时间、
 WonderWallFactor、CompensationGainDB）。AEC 与 Beamforming 不在这条链里，属于另外的算法工作。
 
-## 参数均衡
+## 均衡器与参数均衡
 
-十个滤波器有独立的编辑页：面板里按两次 tab 进入 `Parametric EQ` 页。
+十段均衡有一条调音台式页面，两次 tab 进入，十个推子对应 32 Hz 到 16 kHz：
+
+```
+ Equalizer   on   Heavy Bass
+  +12
+   +9
+   +6         #     #
+   +3   #     |     |                                   #
+   +0                     #     #     #     #     #           #
+   -3
+  0dB     32    64   125   250   500     1k     2k     4k     8k    16k
+        +2.0  +7.0  +5.0  +0.0  -1.0  +0.0  +0.0  +0.0  +2.0  +1.0
+```
+
+左右选频段，上下每次调 0.5 dB（范围 ±12），`p` 切原厂预设，空格开关整段 EQ。
+任何一次调整都会从预设切到自定义，保存后写入配置文件的 `eq_band0` 到 `eq_band9`。
+
+再按一次 tab 是 `Parametric EQ` 页，那里是十个可配置的滤波器。
 
 ```
  Parametric EQ   on   editing: gain
@@ -142,7 +159,7 @@ nahimic-tui
 段数往上会在分频点出现最多 1.4 dB 的凹陷，测试里量化过。
 
 按键：`1-4` 切模式，上下选行，空格开关，左右调增益或切预设，
-`p` 切预设，`m` 静音，`tab` 在渲染、麦克风、参数均衡三页之间循环，
+`p` 切预设，`m` 静音，`tab` 在渲染、麦克风、均衡器、参数均衡四页之间循环，
 `s` 存到 `~/.config/nahimic-linux/config.ini`，`q` 退出。
 
 模式会带出该模式的低音、高音、人声增益和 EQ 预设；行内左右键是相对偏移，
