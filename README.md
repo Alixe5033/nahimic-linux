@@ -22,7 +22,7 @@ filter-chain 上，用原厂 .nsx 调音数据重建笔记本扬声器的处理�
 | 10 段 EQ | 32/64/125/250/500/1k/2k/4k/8k/16k，Q=1.4 | 频点与原厂一致，Q 为估计值 |
 | EQ 预设 | 17 个预设，直接取自 Nahimic3 应用包内的 JSON | 数值一致 |
 | 模式 | Music/Movie/Gaming/Communication，参数取自 AudioProfiles 下的 .nsx | 数值一致 |
-| DRC | 阈值、斜率由 `DRCRate` 折算、输出增益、攻击/释放 | 参数取自 profile，控制律为近似 |
+| DRC | 两段动态控制：在 `Limiter1FreqHz`（250 Hz）分频，低段单检波器按 profile 的攻击/释放，高段三个检波器（短/中/长时间常数）取最严的一个；曲线为阈值以上超出部分乘 `1-Rate`，末级加 profile 的输出增益 | 参数取自 profile，短中长时间常数未在 .nsx 下发，用可配置缺省值 |
 | 多段压缩 | 2 到 5 段 LR4 分频，每段阈值、参考上限、速率、增益，段内快压限；默认 2 段，按 profile 只有 Movie 与 Communication 打开 | 两段分频与参数取自 profile，段数可配 |
 | 低音增强 | 随音量在 `FreqHzAtMaxVolume` 与 `FreqHzWhenThresholdReached` 之间滑动，增益按 `GainMaxVolumeThreshold` 缩放 | 参数取自 profile |
 | 扬声器保护 | 频域 18 段逐段衰减：帧长取块长两倍、sqrt-Hann、50% 重叠，段能量换成 dBFS 后与阈值表逐段比较，超阈值即衰减，快压慢放，声道联动可关 | 33 段阈值表与 profile 里的 18 个数值一一对应；段划分取 40 Hz 到 16 kHz 的对数分度，是估计值 |

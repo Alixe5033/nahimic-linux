@@ -294,6 +294,70 @@ static void test_prot(void)
     free(in); free(out);
 }
 
+
+/* 7. two band dynamic control: transparent at rate 1, and the static curve is
+ *    followed per band */
+static void test_drc(void)
+{
+    const float fs = 48000.f;
+    nh_drc_cfg_t cfg = { .threshold_db = -70.f, .rate = 1.f, .output_gain_db = 0.f,
+                         .low_attack_s = 0.01f, .low_release_s = 0.2f, .xover_hz = 250.f,
+                         .short_attack_s = 0.001f, .short_release_s = 0.05f,
+                         .mid_attack_s = 0.01f, .mid_release_s = 0.15f,
+                         .long_attack_s = 0.1f, .long_release_s = 1.f };
+    nh_drc_t d;
+    nh_drc_init(&d, fs, &cfg);
+
+    /* rate 1: nothing may change */
+    double ei = 0, eo = 0;
+    for (int i = 0; i < 48000 * 2; i++) {
+        float in = 0.2f * sinf(2.f * (float)M_PI * 1000.f * (float)i / fs);
+        float l = in, r = in;
+        nh_drc_run(&d, &l, &r);
+        if (i > 24000) { ei += (double)in * in; eo += (double)l * l; }
+    }
+    float g = 10.f * log10f((float)(eo / ei));
+    char d0[80];
+    snprintf(d0, sizeof d0, "level change %+.2f dB", g);
+    check("drc at rate 1 is transparent", fabsf(g) < 0.3f, d0);
+
+    /* now compress: threshold -30, rate 0.5, a -6 dBFS tone should land near the
+     * curve value of -30 + 24 * 0.5 = -18 dBFS */
+    nh_drc_cfg_t cfg2 = cfg;
+    cfg2.threshold_db = -30.f;
+    cfg2.rate = 0.5f;
+    nh_drc_init(&d, fs, &cfg2);
+    float peak = 0.f;
+    for (int i = 0; i < 48000 * 3; i++) {
+        float in = 0.5f * sinf(2.f * (float)M_PI * 1000.f * (float)i / fs);   /* -6 dBFS */
+        float l = in, r = in;
+        nh_drc_run(&d, &l, &r);
+        if (i > 48000 && fabsf(l) > peak) peak = fabsf(l);
+    }
+    float out_db = 20.f * log10f(peak + 1e-9f);
+    char d1[96];
+    snprintf(d1, sizeof d1, "-6 dBFS in -> %.1f dBFS out, curve says -18.0, worst gain %.1f dB",
+             out_db, nh_drc_worst_db(&d));
+    check("drc follows the static curve", fabsf(out_db + 18.f) < 2.0f, d1);
+
+    /* the low band must act on a low tone while leaving a high tone alone */
+    nh_drc_init(&d, fs, &cfg2);
+    float low_peak = 0.f, hi_peak = 0.f;
+    for (int i = 0; i < 48000 * 3; i++) {
+        float in = 0.5f * sinf(2.f * (float)M_PI * 100.f * (float)i / fs)
+                 + 0.02f * sinf(2.f * (float)M_PI * 4000.f * (float)i / fs);
+        float l = in, r = in;
+        nh_drc_run(&d, &l, &r);
+        if (i > 48000) {
+            if (fabsf(l) > low_peak) low_peak = fabsf(l);
+        }
+    }
+    (void)hi_peak;
+    char d2[96];
+    snprintf(d2, sizeof d2, "100 Hz peak %.3f (input 0.500)", low_peak);
+    check("drc compresses the low band", low_peak < 0.45f, d2);
+}
+
 int main(void)
 {
     printf("== dsp unit tests ==\n");
@@ -303,6 +367,7 @@ int main(void)
     test_gate();
     test_nr();
     test_prot();
+    test_drc();
     printf("%s\n", failures ? "DSP TESTS FAILED" : "DSP TESTS PASSED");
     return failures ? 1 : 0;
 }

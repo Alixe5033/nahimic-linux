@@ -299,4 +299,37 @@ void nh_prot_run(nh_prot_t *p, float *l, float *r);
 /* deepest attenuation currently applied, for the meters */
 float nh_prot_worst_db(const nh_prot_t *p);
 
+/* ------------------------------------------------ two band dynamic control */
+/* The endpoint DRC splits at Limiter1FreqHz (250 Hz in the shipping profiles)
+ * and runs a slow compressor on the low band while the high band uses three
+ * detectors with the short, medium and long Limiter2 time constants, taking the
+ * most restrictive one. That is the shape LimiterMaximizer::MultiBandInstanceData
+ * implies; the exact law is approximated by a slope of (1 - rate). */
+typedef struct {
+    float threshold_db;
+    float rate;              /* 0..1, 1 means no compression */
+    float output_gain_db;
+    float low_attack_s, low_release_s;
+    float xover_hz;
+    float short_attack_s, short_release_s;
+    float mid_attack_s, mid_release_s;
+    float long_attack_s, long_release_s;
+} nh_drc_cfg_t;
+
+typedef struct {
+    nh_drc_cfg_t cfg;
+    nh_xover_t xo[2];
+    nh_env_t low_env[2];
+    nh_env_t hi_env[2][3];
+    float low_gain_db[2];
+    float hi_gain_db[2];
+} nh_drc_t;
+
+void nh_drc_init(nh_drc_t *d, float fs, const nh_drc_cfg_t *cfg);
+void nh_drc_reset(nh_drc_t *d);
+/* one stereo sample pair, replaced in place */
+void nh_drc_run(nh_drc_t *d, float *l, float *r);
+/* worst current gain reduction in dB, for the meters */
+float nh_drc_worst_db(const nh_drc_t *d);
+
 #endif

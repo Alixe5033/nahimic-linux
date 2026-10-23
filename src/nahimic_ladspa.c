@@ -94,6 +94,8 @@ typedef struct {
     nh_bq_t bass[2], treble[2], voice[2];
     nh_bq_t eq[NH_MAX_BANDS][2];
     nh_conv_t conv[2];
+    nh_drc_t drc;
+    int drc_ready;
     nh_prot_t prot;
     int prot_ready;
     int a_prot_bands;
@@ -453,32 +455,20 @@ static void process_hop(nh_inst_t *s)
         nh_conv_run(&s->conv[1], s->pre[1], s->pre[1]);
     }
 
-    /* 3. dynamics on the reconstructed blocks */
-    float peak_in = 0.f;
-    for (int ch = 0; ch < 2; ch++)
+    /* 3. two band dynamic control, then the output gain */
+    if (drc_on && s->drc_ready) {
         for (int j = 0; j < n; j++) {
-            float a = fabsf(s->pre[ch][j]);
-            if (a > peak_in) peak_in = a;
+            float xl = s->pre[0][j], xr = s->pre[1][j];
+            nh_drc_run(&s->drc, &xl, &xr);
+            s->pre[0][j] = xl;
+            s->pre[1][j] = xr;
         }
-
-    float drc_target = 1.f;
-    if (drc_on) {
-        float lvl_db = nh_lin_to_db(peak_in);
-        float thr = s->prof->dev->drc_threshold_db;
-        float slope = 1.f - s->prof->dev->drc_rate;
-        if (slope < 0.f) slope = 0.f;
-        if (slope > 1.f) slope = 1.f;
-        float over = lvl_db - thr;
-        float gr_db = over > 0.f ? -over * slope : 0.f;
-        if (gr_db < s->drc_gr_db) s->drc_gr_db = gr_db;          /* fast down */
-        else s->drc_gr_db += (gr_db - s->drc_gr_db) * 0.02f;      /* slow up */
-        drc_target = nh_db_to_lin(s->drc_gr_db + s->prof->dev->drc_output_gain_db);
     }
 
     for (int j = 0; j < n; j++) {
         float g = nh_ramp_next(&s->out_ramp);
         for (int ch = 0; ch < 2; ch++) {
-            float x = s->pre[ch][j] * drc_target * g;
+            float x = s->pre[ch][j] * g;
             if (s->a_bass_dyn != 0.f) x = nh_bq_run(&s->bass_dyn[ch], x);
             s->pre[ch][j] = x;
         }
@@ -525,7 +515,7 @@ static void process_hop(nh_inst_t *s)
         s->ctl->meter_peak_r = s->peak[1];
         s->ctl->meter_rms_l = s->rms[0];
         s->ctl->meter_rms_r = s->rms[1];
-        s->ctl->meter_gr_db = s->drc_gr_db;
+        s->ctl->meter_gr_db = s->drc_ready ? nh_drc_worst_db(&s->drc) : 0.f;
         s->ctl->meter_prot_db = s->prot_ready ? nh_prot_worst_db(&s->prot) : 0.f;
         s->ctl->alive = 1;
     }
@@ -572,6 +562,25 @@ static void *nh_instantiate(const LADSPA_Descriptor *d, unsigned long fs)
                          NAHIMIC_FIR_TAPS, HOP) != 0)
             goto fail;
     }
+    {
+        nh_drc_cfg_t dc;
+        memset(&dc, 0, sizeof dc);
+        dc.threshold_db = s->prof->dev->drc_threshold_db;
+        dc.rate = s->prof->dev->drc_rate;
+        dc.output_gain_db = s->prof->dev->drc_output_gain_db;
+        dc.low_attack_s = s->prof->dev->drc_attack_s > 0.f ? s->prof->dev->drc_attack_s : 0.01f;
+        dc.low_release_s = s->prof->dev->drc_release_s > 0.f ? s->prof->dev->drc_release_s : 0.2f;
+        dc.xover_hz = s->prof->dev->limiter1_freq > 0.f ? s->prof->dev->limiter1_freq : 250.f;
+        dc.short_attack_s = nh_ini_get_float(&s->ini, "drc_short_attack_s", 0.001f);
+        dc.short_release_s = nh_ini_get_float(&s->ini, "drc_short_release_s", 0.05f);
+        dc.mid_attack_s = nh_ini_get_float(&s->ini, "drc_mid_attack_s", 0.01f);
+        dc.mid_release_s = nh_ini_get_float(&s->ini, "drc_mid_release_s", 0.15f);
+        dc.long_attack_s = nh_ini_get_float(&s->ini, "drc_long_attack_s", 0.1f);
+        dc.long_release_s = nh_ini_get_float(&s->ini, "drc_long_release_s", 1.0f);
+        nh_drc_init(&s->drc, s->fs, &dc);
+        s->drc_ready = 1;
+    }
+
     {
         nh_prot_cfg_t pc;
         memset(&pc, 0, sizeof pc);
@@ -638,6 +647,7 @@ static void nh_activate(LADSPA_Handle h)
     }
     if (s->comp_ready) nh_mbcomp_reset(&s->comp);
     if (s->prot_ready) nh_prot_reset(&s->prot);
+    if (s->drc_ready) nh_drc_reset(&s->drc);
 }
 
 static void nh_run(LADSPA_Handle h, unsigned long n)

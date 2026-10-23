@@ -869,3 +869,86 @@ void nh_prot_run(nh_prot_t *p, float *l, float *r)
         for (int i = n - hop; i < n; i++) p->ola[ch][i] = 0.f;
     }
 }
+
+/* ------------------------------------------------ two band dynamic control */
+
+void nh_drc_init(nh_drc_t *d, float fs, const nh_drc_cfg_t *cfg)
+{
+    memset(d, 0, sizeof(*d));
+    d->cfg = *cfg;
+    float xo[1] = { cfg->xover_hz > 0.f ? cfg->xover_hz : 250.f };
+    for (int ch = 0; ch < 2; ch++) nh_xover_init(&d->xo[ch], fs, 2, xo);
+    for (int ch = 0; ch < 2; ch++) {
+        nh_env_init(&d->low_env[ch], cfg->low_attack_s, cfg->low_release_s, fs);
+        nh_env_init(&d->hi_env[ch][0], cfg->short_attack_s, cfg->short_release_s, fs);
+        nh_env_init(&d->hi_env[ch][1], cfg->mid_attack_s, cfg->mid_release_s, fs);
+        nh_env_init(&d->hi_env[ch][2], cfg->long_attack_s, cfg->long_release_s, fs);
+    }
+    nh_drc_reset(d);
+}
+
+void nh_drc_reset(nh_drc_t *d)
+{
+    for (int ch = 0; ch < 2; ch++) {
+        nh_xover_reset(&d->xo[ch]);
+        d->low_env[ch].env = 0.f;
+        for (int k = 0; k < 3; k++) d->hi_env[ch][k].env = 0.f;
+        d->low_gain_db[ch] = 0.f;
+        d->hi_gain_db[ch] = 0.f;
+    }
+}
+
+float nh_drc_worst_db(const nh_drc_t *d)
+{
+    float worst = 0.f;
+    for (int ch = 0; ch < 2; ch++) {
+        if (d->low_gain_db[ch] < worst) worst = d->low_gain_db[ch];
+        if (d->hi_gain_db[ch] < worst) worst = d->hi_gain_db[ch];
+    }
+    return worst;
+}
+
+/* static curve: below the threshold the band passes, above it the excess is
+ * multiplied by the rate */
+static inline float nh_drc_curve(const nh_drc_cfg_t *cfg, float lvl_db)
+{
+    if (lvl_db <= cfg->threshold_db) return 0.f;
+    float slope = 1.f - cfg->rate;
+    if (slope < 0.f) slope = 0.f;
+    if (slope > 1.f) slope = 1.f;
+    return -(lvl_db - cfg->threshold_db) * slope;
+}
+
+void nh_drc_run(nh_drc_t *d, float *l, float *r)
+{
+    const float makeup = nh_db_to_lin(d->cfg.output_gain_db);
+    float band[2][2];
+    nh_xover_run(&d->xo[0], *l, band[0]);
+    nh_xover_run(&d->xo[1], *r, band[1]);
+
+    float yl = 0.f, yr = 0.f;
+    for (int ch = 0; ch < 2; ch++) {
+        /* low band: one slow detector */
+        float pl = nh_env_run(&d->low_env[ch], band[ch][0]);
+        float gr = nh_drc_curve(&d->cfg, nh_lin_to_db(pl));
+        float a = gr < d->low_gain_db[ch] ? 0.5f : 0.02f;
+        d->low_gain_db[ch] += (gr - d->low_gain_db[ch]) * a;
+
+        /* high band: three detectors, the most restrictive wins */
+        float worst = 0.f;
+        for (int k = 0; k < 3; k++) {
+            float pk = nh_env_run(&d->hi_env[ch][k], band[ch][1]);
+            float g = nh_drc_curve(&d->cfg, nh_lin_to_db(pk));
+            if (g < worst) worst = g;
+        }
+        a = worst < d->hi_gain_db[ch] ? 0.5f : 0.02f;
+        d->hi_gain_db[ch] += (worst - d->hi_gain_db[ch]) * a;
+
+        float out = band[ch][0] * nh_db_to_lin(d->low_gain_db[ch]) +
+                    band[ch][1] * nh_db_to_lin(d->hi_gain_db[ch]);
+        if (ch == 0) yl = out * makeup;
+        else yr = out * makeup;
+    }
+    *l = yl;
+    *r = yr;
+}
