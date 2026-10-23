@@ -332,4 +332,50 @@ void nh_drc_run(nh_drc_t *d, float *l, float *r);
 /* worst current gain reduction in dB, for the meters */
 float nh_drc_worst_db(const nh_drc_t *d);
 
+/* ------------------------------------------------- binaural spatial (HRTF) */
+#define NH_SPATIAL_MAX_SRC 8
+
+typedef struct {
+    int ndirs, taps, rate;
+    float first_az, step;
+    float *data;        /* ndirs * 2 * taps, left then right per direction */
+} nh_hrir_t;
+
+/* reads the NHRI blob written by tools/hrir_import.py */
+int nh_hrir_load(nh_hrir_t *h, const char *path);
+void nh_hrir_free(nh_hrir_t *h);
+/* interpolate the pair at azimuth (degrees, positive to the left) into taps;
+ * returns 0 on success */
+int nh_hrir_interp(const nh_hrir_t *h, float azimuth, float *left, float *right);
+
+typedef struct {
+    int enabled;
+    float center_gain;     /* amount of centre extracted from L+R */
+    float side_gain;       /* amount of side signal sent to the surrounds */
+    float rear_gain;       /* extra rear pair, fed from the delayed side signal */
+    float lfe_gain;        /* low passed L+R */
+    float rear_delay_ms;
+    float speaker_azimuth[NH_SPATIAL_MAX_SRC];
+    float output_gain;
+} nh_spatial_cfg_t;
+
+typedef struct {
+    nh_spatial_cfg_t cfg;
+    const nh_hrir_t *hrir;
+    int hop;
+    nh_conv_t conv[NH_SPATIAL_MAX_SRC][2];
+    int ready;
+    nh_bq_t lfe_lp[2];
+    float *delay;          /* rear side delay line, mono */
+    int delay_len, delay_pos;
+    float *src[NH_SPATIAL_MAX_SRC];
+} nh_spatial_t;
+
+int nh_spatial_init(nh_spatial_t *s, float fs, int hop, const nh_spatial_cfg_t *cfg,
+                    const nh_hrir_t *hrir);
+void nh_spatial_free(nh_spatial_t *s);
+void nh_spatial_reset(nh_spatial_t *s);
+/* one stereo hop in place: L/R become binaural L/R */
+void nh_spatial_run(nh_spatial_t *s, float *l, float *r);
+
 #endif

@@ -358,6 +358,97 @@ static void test_drc(void)
     check("drc compresses the low band", low_peak < 0.45f, d2);
 }
 
+
+/* 8. binaural placement: a left panned source arrives earlier and louder at the
+ *    left ear, a centred one arrives the same at both */
+static void test_spatial(void)
+{
+    nh_hrir_t hrir;
+    if (nh_hrir_load(&hrir, "data/hrir/listen1048.bin") != 0) {
+        check("hrtf set loads (run make hrir first)", 0, "missing data/hrir/listen1048.bin");
+        return;
+    }
+    char d0[96];
+    snprintf(d0, sizeof d0, "%d directions, %d taps, %d Hz, %.1f degree step",
+             hrir.ndirs, hrir.taps, hrir.rate, hrir.step);
+    check("hrtf set loads", hrir.ndirs == 72 && hrir.taps == 261, d0);
+
+    nh_spatial_cfg_t cfg;
+    memset(&cfg, 0, sizeof cfg);
+    cfg.enabled = 1;
+    cfg.center_gain = 0.4f;
+    cfg.side_gain = 0.5f;
+    cfg.rear_gain = 0.2f;
+    cfg.lfe_gain = 0.f;
+    cfg.rear_delay_ms = 12.f;
+    cfg.output_gain = 0.35f;
+    const float az[NH_SPATIAL_MAX_SRC] = { 30.f, -30.f, 0.f, 0.f, 110.f, -110.f, 150.f, -150.f };
+    for (int i = 0; i < NH_SPATIAL_MAX_SRC; i++) cfg.speaker_azimuth[i] = az[i];
+
+    nh_spatial_t sp;
+    if (nh_spatial_init(&sp, 48000.f, 256, &cfg, &hrir) != 0) {
+        check("spatial stage initialises", 0, "");
+        nh_hrir_free(&hrir);
+        return;
+    }
+
+    /* hard left: a 500 Hz tone in the left channel only */
+    const int hop = 256, total = 96000;
+    float *inl = calloc((size_t)total, sizeof(float));
+    float *inr = calloc((size_t)total, sizeof(float));
+    float *outl = calloc((size_t)total, sizeof(float));
+    float *outr = calloc((size_t)total, sizeof(float));
+    for (int i = 0; i < total; i++) inl[i] = 0.2f * sinf(2.f * (float)M_PI * 500.f * (float)i / 48000.f);
+
+    for (int pos = 0; pos + hop <= total; pos += hop) {
+        float l[256], r[256];
+        for (int i = 0; i < hop; i++) { l[i] = inl[pos + i]; r[i] = inr[pos + i]; }
+        nh_spatial_run(&sp, l, r);
+        for (int i = 0; i < hop; i++) { outl[pos + i] = l[i]; outr[pos + i] = r[i]; }
+    }
+
+    /* inter-aural delay from the cross correlation over the settled part */
+    int best_lag = 0;
+    double best = -1e30;
+    for (int lag = -60; lag <= 60; lag++) {
+        double s = 0;
+        for (int i = total / 2; i < total / 2 + 8192; i++) {
+            int j = i + lag;
+            if (j < 0 || j >= total) continue;
+            s += (double)outl[i] * outr[j];
+        }
+        if (s > best) { best = s; best_lag = lag; }
+    }
+    double el = 0, er_ = 0;
+    for (int i = total / 2; i < total; i++) { el += (double)outl[i] * outl[i]; er_ += (double)outr[i] * outr[i]; }
+    float ild = 10.f * log10f((float)(el / er_));
+    char d1[96];
+    snprintf(d1, sizeof d1, "left leads right by %d samples, ild %+.1f dB", best_lag, ild);
+    check("a left source arrives early and loud at the left ear", best_lag > 5 && ild > 3.f, d1);
+
+    /* centred: both channels equal */
+    nh_spatial_reset(&sp);
+    memset(outl, 0, (size_t)total * sizeof(float));
+    memset(outr, 0, (size_t)total * sizeof(float));
+    for (int i = 0; i < total; i++) inr[i] = inl[i];
+    for (int pos = 0; pos + hop <= total; pos += hop) {
+        float l[256], r[256];
+        for (int i = 0; i < hop; i++) { l[i] = inl[pos + i]; r[i] = inr[pos + i]; }
+        nh_spatial_run(&sp, l, r);
+        for (int i = 0; i < hop; i++) { outl[pos + i] = l[i]; outr[pos + i] = r[i]; }
+    }
+    el = er_ = 0;
+    for (int i = total / 2; i < total; i++) { el += (double)outl[i] * outl[i]; er_ += (double)outr[i] * outr[i]; }
+    float bal = 10.f * log10f((float)(el / er_));
+    char d2[80];
+    snprintf(d2, sizeof d2, "left/right balance %+.3f dB", bal);
+    check("a centred source stays centred", fabsf(bal) < 0.5f, d2);
+
+    nh_spatial_free(&sp);
+    nh_hrir_free(&hrir);
+    free(inl); free(inr); free(outl); free(outr);
+}
+
 int main(void)
 {
     printf("== dsp unit tests ==\n");
@@ -368,6 +459,7 @@ int main(void)
     test_nr();
     test_prot();
     test_drc();
+    test_spatial();
     printf("%s\n", failures ? "DSP TESTS FAILED" : "DSP TESTS PASSED");
     return failures ? 1 : 0;
 }

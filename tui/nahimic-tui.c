@@ -63,6 +63,7 @@ enum {
     ROW_PROTECT,
     ROW_LIMITER,
     ROW_COMP,
+    ROW_SPATIAL,
     ROW_INGAIN,
     ROW_OUTGAIN,
     ROW_MUTE,
@@ -72,7 +73,7 @@ enum {
 static const char *row_label[ROW_COUNT] = {
     "Bass boost", "Treble boost", "Voice boost", "Equalizer",
     "Volume stabilizer", "Speaker protection", "Limiter", "Multiband comp",
-    "Input gain", "Output gain", "Mute"
+    "Virtual surround", "Input gain", "Output gain", "Mute"
 };
 
 #define TUI_PAGE_RENDER 0
@@ -192,8 +193,10 @@ static void load_ini_into_ctl(app_t *a)
     nh_ini_load(&a->ini, a->cfg_path);
 
     static const char *keys[NH_SW_COUNT] = { "bypass", "mute", "bass", "treble",
-                                             "voice", "eq", "drc", "protect", "limiter", "comp" };
+                                             "voice", "eq", "drc", "protect", "limiter",
+                                             "comp", "spatial" };
     c->mode = nh_ini_get_int(&a->ini, "mode", c->mode);
+    c->spatial_angle = nh_ini_get_float(&a->ini, "spatial_angle", c->spatial_angle);
     c->comp_bands = nh_ini_get_int(&a->ini, "comp_bands", c->comp_bands);
     for (int i = 0; i < NH_SW_COUNT; i++) {
         int def = (i == NH_SW_BYPASS || i == NH_SW_MUTE) ? 0 : 1;
@@ -216,8 +219,10 @@ static void save_ini(app_t *a)
 {
     nh_ctl_t *c = a->ctl;
     static const char *keys[NH_SW_COUNT] = { "bypass", "mute", "bass", "treble",
-                                             "voice", "eq", "drc", "protect", "limiter", "comp" };
+                                             "voice", "eq", "drc", "protect", "limiter",
+                                             "comp", "spatial" };
     nh_ini_set_int(&a->ini, "mode", c->mode);
+    nh_ini_set_float(&a->ini, "spatial_angle", c->spatial_angle);
     nh_ini_set_int(&a->ini, "comp_bands", c->comp_bands);
     for (int i = 0; i < NH_SW_COUNT; i++) nh_ini_set_int(&a->ini, keys[i], c->sw[i]);
     nh_ini_set_int(&a->ini, "eq_preset", c->eq_preset);
@@ -320,6 +325,10 @@ static void draw(app_t *a)
         case ROW_COMP:
             snprintf(value, sizeof value, "%s (%d bands)", c->sw[NH_SW_COMP] ? "on" : "off",
                      c->comp_bands);
+            break;
+        case ROW_SPATIAL:
+            snprintf(value, sizeof value, "%s  speakers at +-%.0f deg",
+                     c->sw[NH_SW_SPATIAL] ? "on" : "off", c->spatial_angle);
             break;
         case ROW_INGAIN:
             snprintf(value, sizeof value, "%+5.1f dB", c->in_gain_db);
@@ -508,6 +517,10 @@ static void adjust(app_t *a, int dir)
         c->out_gain_db = fmaxf(-24.f, fminf(12.f, c->out_gain_db + dir * step));
         set_status(a, "output gain %+.1f dB", c->out_gain_db);
         break;
+    case ROW_SPATIAL:
+        c->spatial_angle = fmaxf(10.f, fminf(60.f, c->spatial_angle + dir * 5.f));
+        set_status(a, "virtual speakers at +-%.0f degrees", c->spatial_angle);
+        break;
     case ROW_COMP:
         c->comp_bands = c->comp_bands + dir;
         if (c->comp_bands < 2) c->comp_bands = 2;
@@ -531,6 +544,10 @@ static void toggle(app_t *a)
     case ROW_PROTECT: c->sw[NH_SW_PROTECT] ^= 1; set_status(a, "protection %s", c->sw[NH_SW_PROTECT] ? "on" : "off"); break;
     case ROW_LIMITER: c->sw[NH_SW_LIMITER] ^= 1; set_status(a, "limiter %s", c->sw[NH_SW_LIMITER] ? "on" : "off"); break;
     case ROW_COMP: c->sw[NH_SW_COMP] ^= 1; set_status(a, "multiband compressor %s", c->sw[NH_SW_COMP] ? "on" : "off"); break;
+    case ROW_SPATIAL:
+        c->sw[NH_SW_SPATIAL] ^= 1;
+        set_status(a, "virtual surround %s", c->sw[NH_SW_SPATIAL] ? "on, use headphones" : "off");
+        break;
     case ROW_MUTE: c->sw[NH_SW_MUTE] ^= 1; set_status(a, "%s", c->sw[NH_SW_MUTE] ? "muted" : "unmuted"); break;
     default: break;
     }

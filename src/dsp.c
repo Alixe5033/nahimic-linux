@@ -16,6 +16,8 @@
 #endif
 #define LIMIT_CEIL_LOCAL 0.891f
 
+#define HOP_STATIC 256
+
 #ifndef M_LN2
 #define M_LN2 0.69314718055994530942
 #endif
@@ -951,4 +953,184 @@ void nh_drc_run(nh_drc_t *d, float *l, float *r)
     }
     *l = yl;
     *r = yr;
+}
+
+/* ------------------------------------------------- binaural spatial (HRTF) */
+
+int nh_hrir_load(nh_hrir_t *h, const char *path)
+{
+    memset(h, 0, sizeof(*h));
+    FILE *f = fopen(path, "rb");
+    if (!f) return -1;
+    unsigned char head[32];
+    if (fread(head, 1, sizeof head, f) != sizeof head) { fclose(f); return -1; }
+    if (memcmp(head, "NHRI", 4) != 0) { fclose(f); return -1; }
+    uint32_t version, ndirs, taps, rate;
+    float first_az, step;
+    uint32_t flags;
+    memcpy(&version, head + 4, 4);
+    memcpy(&ndirs, head + 8, 4);
+    memcpy(&taps, head + 12, 4);
+    memcpy(&rate, head + 16, 4);
+    memcpy(&first_az, head + 20, 4);
+    memcpy(&step, head + 24, 4);
+    memcpy(&flags, head + 28, 4);
+    if (version != 1 || ndirs < 2 || taps < 8) { fclose(f); return -1; }
+    size_t want = (size_t)ndirs * 2 * taps;
+    h->data = malloc(want * sizeof(float));
+    if (!h->data) { fclose(f); return -1; }
+    if (fread(h->data, sizeof(float), want, f) != want) {
+        fclose(f); free(h->data); h->data = NULL; return -1;
+    }
+    fclose(f);
+    h->ndirs = (int)ndirs;
+    h->taps = (int)taps;
+    h->rate = (int)rate;
+    h->first_az = first_az;
+    h->step = step;
+    (void)flags;
+    return 0;
+}
+
+void nh_hrir_free(nh_hrir_t *h)
+{
+    free(h->data);
+    memset(h, 0, sizeof(*h));
+}
+
+int nh_hrir_interp(const nh_hrir_t *h, float azimuth, float *left, float *right)
+{
+    if (!h || !h->data) return -1;
+    float pos = (azimuth - h->first_az) / h->step;
+    /* wrap into the grid, which covers the full circle */
+    int n = h->ndirs;
+    float span = (float)n;
+    while (pos < 0.f) pos += span;
+    while (pos >= span) pos -= span;
+    int i0 = (int)pos;
+    int i1 = (i0 + 1) % n;
+    float f = pos - (float)i0;
+    const float *d0 = h->data + (size_t)i0 * 2 * h->taps;
+    const float *d1 = h->data + (size_t)i1 * 2 * h->taps;
+    for (int t = 0; t < h->taps; t++) {
+        left[t] = d0[t] * (1.f - f) + d1[t] * f;
+        right[t] = d0[h->taps + t] * (1.f - f) + d1[h->taps + t] * f;
+    }
+    return 0;
+}
+
+int nh_spatial_init(nh_spatial_t *sp, float fs, int hop, const nh_spatial_cfg_t *cfg,
+                    const nh_hrir_t *hrir)
+{
+    memset(sp, 0, sizeof(*sp));
+    if (!hrir || !hrir->data) return -1;
+    sp->cfg = *cfg;
+    sp->hrir = hrir;
+    sp->hop = hop;
+    if (hop < 64) hop = 256;
+    sp->hop = hop;
+
+    int taps = hrir->taps;
+    float *lir = malloc((size_t)taps * sizeof(float));
+    float *rir = malloc((size_t)taps * sizeof(float));
+    float *tmp = calloc((size_t)taps, sizeof(float));
+    if (!lir || !rir || !tmp) { free(lir); free(rir); free(tmp); return -1; }
+
+    for (int s = 0; s < NH_SPATIAL_MAX_SRC; s++) {
+        sp->src[s] = calloc((size_t)hop, sizeof(float));
+        if (!sp->src[s]) { free(lir); free(rir); free(tmp); return -1; }
+        if (nh_hrir_interp(hrir, cfg->speaker_azimuth[s], lir, rir) != 0) {
+            free(lir); free(rir); free(tmp); return -1;
+        }
+        /* the convolver needs block aligned taps; pad the interpolation result */
+        memset(tmp, 0, (size_t)taps * sizeof(float));
+        memcpy(tmp, lir, (size_t)taps * sizeof(float));
+        if (nh_conv_init(&sp->conv[s][0], tmp, taps, hop) != 0) {
+            free(lir); free(rir); free(tmp); return -1;
+        }
+        memcpy(tmp, rir, (size_t)taps * sizeof(float));
+        if (nh_conv_init(&sp->conv[s][1], tmp, taps, hop) != 0) {
+            free(lir); free(rir); free(tmp); return -1;
+        }
+    }
+    free(lir); free(rir); free(tmp);
+
+    /* rear pair delay and the low pass used for the LFE channel */
+    float dr_ms = cfg->rear_delay_ms > 0.f ? cfg->rear_delay_ms : 12.f;
+    sp->delay_len = (int)(dr_ms * 0.001f * fs);
+    if (sp->delay_len < 1) sp->delay_len = 1;
+    if (sp->delay_len > 4096) sp->delay_len = 4096;
+    sp->delay = calloc((size_t)sp->delay_len, sizeof(float));
+    if (!sp->delay) return -1;
+    for (int ch = 0; ch < 2; ch++)
+        sp->lfe_lp[ch].c = nh_bq_design(BQ_LPF, 120.0, 0.7071, 0, 1, fs);
+
+    sp->ready = 1;
+    return 0;
+}
+
+void nh_spatial_free(nh_spatial_t *sp)
+{
+    for (int s = 0; s < NH_SPATIAL_MAX_SRC; s++) {
+        nh_conv_free(&sp->conv[s][0]);
+        nh_conv_free(&sp->conv[s][1]);
+        free(sp->src[s]);
+    }
+    free(sp->delay);
+    memset(sp, 0, sizeof(*sp));
+}
+
+void nh_spatial_reset(nh_spatial_t *sp)
+{
+    for (int s = 0; s < NH_SPATIAL_MAX_SRC; s++) {
+        nh_conv_reset(&sp->conv[s][0]);
+        nh_conv_reset(&sp->conv[s][1]);
+        memset(sp->src[s], 0, (size_t)sp->hop * sizeof(float));
+    }
+    if (sp->delay) memset(sp->delay, 0, (size_t)sp->delay_len * sizeof(float));
+    sp->delay_pos = 0;
+    for (int ch = 0; ch < 2; ch++) nh_bq_reset(&sp->lfe_lp[ch]);
+}
+
+/* upmix stereo into the eight source signals, then place each one binaurally */
+void nh_spatial_run(nh_spatial_t *sp, float *l, float *r)
+{
+    if (!sp->ready || !sp->cfg.enabled) return;
+    const int hop = sp->hop;
+    const nh_spatial_cfg_t *c = &sp->cfg;
+
+    for (int i = 0; i < hop; i++) {
+        float ls = l[i], rs = r[i];
+        float centre = 0.5f * (ls + rs) * c->center_gain;
+        float side = 0.5f * (ls - rs) * c->side_gain;
+
+        /* rear pair reads the side signal through a short delay line */
+        float delayed = sp->delay[sp->delay_pos];
+        sp->delay[sp->delay_pos] = side;
+        if (++sp->delay_pos >= sp->delay_len) sp->delay_pos = 0;
+
+        float lfe = nh_bq_run(&sp->lfe_lp[0], 0.5f * (ls + rs)) * c->lfe_gain;
+
+        sp->src[0][i] = ls - 0.5f * centre;      /* front left  */
+        sp->src[1][i] = rs - 0.5f * centre;      /* front right */
+        sp->src[2][i] = centre;                  /* centre      */
+        sp->src[3][i] = lfe;                     /* LFE         */
+        sp->src[4][i] = side;                    /* side left   */
+        sp->src[5][i] = -side;                   /* side right  */
+        sp->src[6][i] = delayed * c->rear_gain;  /* rear left   */
+        sp->src[7][i] = -delayed * c->rear_gain; /* rear right  */
+    }
+
+    float acc_l[HOP_STATIC], acc_r[HOP_STATIC];
+    for (int i = 0; i < hop && i < HOP_STATIC; i++) { acc_l[i] = 0.f; acc_r[i] = 0.f; }
+
+    for (int s = 0; s < NH_SPATIAL_MAX_SRC; s++) {
+        float outl[HOP_STATIC], outr[HOP_STATIC];
+        nh_conv_run(&sp->conv[s][0], sp->src[s], outl);
+        nh_conv_run(&sp->conv[s][1], sp->src[s], outr);
+        for (int i = 0; i < hop; i++) { acc_l[i] += outl[i]; acc_r[i] += outr[i]; }
+    }
+
+    float g = c->output_gain > 0.f ? c->output_gain : 1.f;
+    for (int i = 0; i < hop; i++) { l[i] = acc_l[i] * g; r[i] = acc_r[i] * g; }
 }

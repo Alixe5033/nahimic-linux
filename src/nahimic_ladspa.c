@@ -94,6 +94,10 @@ typedef struct {
     nh_bq_t bass[2], treble[2], voice[2];
     nh_bq_t eq[NH_MAX_BANDS][2];
     nh_conv_t conv[2];
+    nh_hrir_t hrir;
+    nh_spatial_t spatial;
+    int spatial_ready;
+    float a_spatial_angle;
     nh_drc_t drc;
     int drc_ready;
     nh_prot_t prot;
@@ -251,6 +255,8 @@ typedef struct {
     int mode, sw[NH_SW_COUNT], preset;
     float bass, treble, voice, in_gain, out_gain, volume;
     int comp_bands;
+    int spatial_on;
+    float spatial_angle;
     float comp_thr, comp_rate, comp_ref, comp_attack, comp_release;
     int have;
 } nh_params_t;
@@ -278,6 +284,8 @@ static void read_params(nh_inst_t *s, nh_params_t *p)
         p->out_gain = s->ctl->out_gain_db;
         p->volume = s->ctl->volume;
         p->comp_bands = s->ctl->comp_bands;
+        p->spatial_on = s->ctl->sw[NH_SW_SPATIAL];
+        p->spatial_angle = s->ctl->spatial_angle;
         if (!p->sw[NH_SW_EQ]) p->preset = -2; /* forced flat */
         return;
     }
@@ -286,7 +294,8 @@ static void read_params(nh_inst_t *s, nh_params_t *p)
     p->mode = nh_ini_get_int(&s->ini, "mode", 0);
     for (int i = 0; i < NH_SW_COUNT; i++) {
         static const char *keys[NH_SW_COUNT] = { "bypass", "mute", "bass", "treble",
-                                                 "voice", "eq", "drc", "protect", "limiter", "comp" };
+                                                 "voice", "eq", "drc", "protect", "limiter",
+                                                 "comp", "spatial" };
         /* bypass and mute default to off, every enhancement defaults to on */
         int def = (i == NH_SW_BYPASS || i == NH_SW_MUTE) ? 0 : 1;
         p->sw[i] = nh_ini_get_int(&s->ini, keys[i], def);
@@ -304,6 +313,8 @@ static void read_params(nh_inst_t *s, nh_params_t *p)
         p->comp_release = m->comp_release > 0.f ? m->comp_release : 0.15f;
     }
     p->comp_bands = nh_ini_get_int(&s->ini, "comp_bands", 2);
+    p->spatial_on = nh_ini_get_int(&s->ini, "spatial", 0);
+    p->spatial_angle = nh_ini_get_float(&s->ini, "spatial_angle", 30.f);
     p->in_gain = nh_ini_get_float(&s->ini, "in_gain_db", s->prof->dev->master_in_gain);
     p->out_gain = nh_ini_get_float(&s->ini, "out_gain_db", s->prof->dev->master_out_gain);
     p->volume = nh_ini_get_float(&s->ini, "volume", 1.f);
@@ -449,10 +460,29 @@ static void process_hop(nh_inst_t *s)
         }
     }
 
-    /* 2. device optimisation FIR, 2048 taps, partitioned convolution */
-    if (s->prof->dev->use_fir) {
+    /* 2. device optimisation FIR, 2048 taps, partitioned convolution. Skipped
+     * when virtualising: it corrects a speaker, not a headphone. */
+    const int spatial_on = p.spatial_on && s->spatial_ready;
+    if (s->prof->dev->use_fir && !spatial_on) {
         nh_conv_run(&s->conv[0], s->pre[0], s->pre[0]);
         nh_conv_run(&s->conv[1], s->pre[1], s->pre[1]);
+    }
+
+    if (spatial_on) {
+        if (fabsf(p.spatial_angle - s->a_spatial_angle) > 0.01f) {
+            /* rebuild the placement when the virtual speaker angle moves */
+            nh_spatial_cfg_t sc = s->spatial.cfg;
+            sc.speaker_azimuth[0] = p.spatial_angle;
+            sc.speaker_azimuth[1] = -p.spatial_angle;
+            nh_spatial_free(&s->spatial);
+            if (nh_spatial_init(&s->spatial, s->fs, n, &sc, &s->hrir) == 0) {
+                s->spatial_ready = 1;
+                s->a_spatial_angle = p.spatial_angle;
+            } else {
+                s->spatial_ready = 0;
+            }
+        }
+        if (s->spatial_ready) nh_spatial_run(&s->spatial, s->pre[0], s->pre[1]);
     }
 
     /* 3. two band dynamic control, then the output gain */
@@ -562,6 +592,48 @@ static void *nh_instantiate(const LADSPA_Descriptor *d, unsigned long fs)
                          NAHIMIC_FIR_TAPS, HOP) != 0)
             goto fail;
     }
+    {
+        /* the HRTF set: env override, then the installed path, then the repo */
+        const char *hrir_path = getenv("NAHIMIC_HRIR");
+        char fallback[512];
+        if (!hrir_path) {
+            const char *xdg = getenv("XDG_DATA_HOME");
+            const char *home = getenv("HOME");
+            char base[400];
+            if (xdg && *xdg) snprintf(base, sizeof base, "%s", xdg);
+            else snprintf(base, sizeof base, "%s/.local/share", home ? home : ".");
+            snprintf(fallback, sizeof fallback, "%s/nahimic-linux/hrir/listen1048.bin", base);
+            if (nh_hrir_load(&s->hrir, fallback) != 0)
+                nh_hrir_load(&s->hrir, "data/hrir/listen1048.bin");
+        } else {
+            nh_hrir_load(&s->hrir, hrir_path);
+        }
+        if (s->hrir.data) {
+            nh_spatial_cfg_t sc;
+            memset(&sc, 0, sizeof sc);
+            sc.enabled = 1;
+            sc.center_gain = nh_ini_get_float(&s->ini, "spatial_center", 0.4f);
+            sc.side_gain = nh_ini_get_float(&s->ini, "spatial_side", 0.5f);
+            sc.rear_gain = nh_ini_get_float(&s->ini, "spatial_rear", 0.2f);
+            sc.lfe_gain = nh_ini_get_float(&s->ini, "spatial_lfe", 0.f);
+            sc.rear_delay_ms = nh_ini_get_float(&s->ini, "spatial_rear_delay_ms", 12.f);
+            sc.output_gain = nh_ini_get_float(&s->ini, "spatial_gain", 0.45f);
+            float angle = nh_ini_get_float(&s->ini, "spatial_angle", 30.f);
+            sc.speaker_azimuth[0] = angle;
+            sc.speaker_azimuth[1] = -angle;
+            sc.speaker_azimuth[2] = 0.f;
+            sc.speaker_azimuth[3] = 0.f;
+            sc.speaker_azimuth[4] = 110.f;
+            sc.speaker_azimuth[5] = -110.f;
+            sc.speaker_azimuth[6] = 150.f;
+            sc.speaker_azimuth[7] = -150.f;
+            if (nh_spatial_init(&s->spatial, s->fs, HOP, &sc, &s->hrir) == 0) {
+                s->spatial_ready = 1;
+                s->a_spatial_angle = angle;
+            }
+        }
+    }
+
     {
         nh_drc_cfg_t dc;
         memset(&dc, 0, sizeof dc);
@@ -711,6 +783,8 @@ static void nh_cleanup(LADSPA_Handle h)
     ctl_close(s);
     for (int ch = 0; ch < 2; ch++) nh_conv_free(&s->conv[ch]);
     if (s->prot_ready) nh_prot_free(&s->prot);
+    if (s->spatial_ready) nh_spatial_free(&s->spatial);
+    nh_hrir_free(&s->hrir);
     nh_ini_free(&s->ini);
     free(s);
 }

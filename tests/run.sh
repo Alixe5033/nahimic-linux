@@ -130,6 +130,44 @@ else:
 PY
 
 echo
+echo "== test 2d: virtual surround (upmix + binaural) =="
+python3 - "$HERE" <<'PY' || fail=1
+import math, os, struct, subprocess, sys, tempfile, wave
+here = sys.argv[1]
+d = tempfile.mkdtemp()
+os.makedirs(d + "/nahimic-linux")
+src = os.path.join(d, "left.wav")
+w = wave.open(src, "wb"); w.setnchannels(2); w.setsampwidth(4); w.setframerate(48000)
+fr = bytearray()
+for i in range(48000 * 2):
+    fr += struct.pack("<ff", 0.2 * math.sin(2 * math.pi * 500 * i / 48000), 0.0)
+w.writeframes(bytes(fr)); w.close()
+
+def render(spatial):
+    cfg = {"mode": "0", "bass": "0", "treble": "0", "voice": "0", "eq": "0", "drc": "0",
+           "protect": "0", "limiter": "0", "comp": "0", "spatial": str(spatial),
+           "spatial_angle": "30", "eq_preset": "-1"}
+    open(d + "/nahimic-linux/config.ini", "w").write("\n".join("%s = %s" % kv for kv in cfg.items()))
+    env = dict(os.environ); env["XDG_CONFIG_HOME"] = d; env["NAHIMIC_CTL_PATH"] = d + "/ctl.shm"
+    out = os.path.join(d, "o%d.wav" % spatial)
+    subprocess.run([os.path.join(here, "offline-test"), "--so", os.path.join(here, "nahimic_ladspa.so"),
+                    "--in", src, "--out", out], env=env, check=True, stdout=subprocess.DEVNULL)
+    b = open(out, "rb").read(); i = b.find(b"data"); n = (len(b) - i - 8) // 4
+    x = struct.unpack("<%df" % n, b[i + 8:i + 8 + 4 * n])
+    l, r = x[0::2], x[1::2]
+    rms = lambda v: math.sqrt(sum(a * a for a in v) / len(v))
+    return rms(l), rms(r)
+
+l0, r0 = render(0)
+l1, r1 = render(1)
+print("   spatial off: L %.4f R %.4f | on: L %.4f R %.4f" % (l0, r0, l1, r1))
+if r0 < 1e-6 and r1 > 0.02 and l1 > 0.02:
+    print("PASS: a hard left source bleeds into the right ear only when virtualising")
+else:
+    print("FAIL: virtual surround did not place the source"); sys.exit(1)
+PY
+
+echo
 echo "== test 3: PipeWire configuration sanity =="
 if grep -q "nahimic_apo4_chain" data/50-nahimic.conf && grep -q "@PLUGIN@" data/50-nahimic.conf; then
     echo "PASS: filter-chain fragment references the LADSPA label and the plugin path placeholder"
