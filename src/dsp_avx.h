@@ -70,7 +70,7 @@ NH_AVX_INLINE void first_three(nh_fft_t *f, const float *xr, const float *xi, __
 }
 
 NH_AVX_INLINE void fft_stage(nh_fft_t *f, int h, __m256 sign,
-                              float *re, float *imag, __m256 scale)
+                             float *lo, float *hi, float *imag, __m256 scale)
 {
     const int n = f->n;
     for (int i = 0; i < n; i += 2 * h) {
@@ -82,8 +82,8 @@ NH_AVX_INLINE void fft_stage(nh_fft_t *f, int h, __m256 sign,
             __m256 ur = _mm256_loadu_ps(r), ui = _mm256_loadu_ps(im);
             __m256 xr = _mm256_loadu_ps(r + h), xi = _mm256_loadu_ps(im + h);
             butterfly(&ur, &ui, &xr, &xi, wr, wi);
-            _mm256_storeu_ps(re + i + j, ur * scale);
-            _mm256_storeu_ps(re + i + j + h, xr * scale);
+            if (lo) _mm256_storeu_ps(lo + i + j, ur * scale);
+            _mm256_storeu_ps(hi + i + j, xr * scale);
             if (imag) {
                 _mm256_storeu_ps(imag + i + j, ui * scale);
                 _mm256_storeu_ps(imag + i + j + h, xi * scale);
@@ -93,7 +93,7 @@ NH_AVX_INLINE void fft_stage(nh_fft_t *f, int h, __m256 sign,
 }
 
 static NH_AVX void nh_fft_avx(nh_fft_t *f, const float *in_re, const float *in_im,
-                              float *out_re, float *out_im, int inverse)
+                              float *out_re, float *out_im, int inverse, int tail_only)
 {
     const int n = f->n;
     /* Negate the sine for a forward transform, including sin(0). */
@@ -101,11 +101,24 @@ static NH_AVX void nh_fft_avx(nh_fft_t *f, const float *in_re, const float *in_i
     first_three(f, in_re, in_im, sign);
 
     for (int h = 8; h < n / 2; h *= 2)
-        fft_stage(f, h, sign, f->re, f->im, _mm256_set1_ps(1.f));
+        fft_stage(f, h, sign, f->re, f->re + h, f->im, _mm256_set1_ps(1.f));
 
     /* Fuse the last stage with scaling and the copy to the caller. */
     __m256 scale = _mm256_set1_ps(inverse ? 1.f / n : 1.f);
-    fft_stage(f, n / 2, sign, out_re, out_im, scale);
+    if (tail_only) fft_stage(f, n / 2, sign, NULL, out_re, NULL, scale);
+    else fft_stage(f, n / 2, sign, out_re, out_re + n / 2, out_im, scale);
+}
+
+/* Accumulate one partition across bins, preserving the order per bin. */
+static NH_AVX void cmac_avx(float *ar, float *ai, const float *xr, const float *xi,
+                            const float *hr, const float *hi, int n)
+{
+    for (int k = 0; k < n; k += 8) {
+        __m256 r = _mm256_loadu_ps(xr + k), i = _mm256_loadu_ps(xi + k);
+        __m256 a = _mm256_loadu_ps(hr + k), b = _mm256_loadu_ps(hi + k);
+        _mm256_storeu_ps(ar + k, _mm256_loadu_ps(ar + k) + (r * a - i * b));
+        _mm256_storeu_ps(ai + k, _mm256_loadu_ps(ai + k) + (r * b + i * a));
+    }
 }
 
 #undef NH_AVX_INLINE

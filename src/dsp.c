@@ -195,7 +195,7 @@ void nh_fft_run(nh_fft_t *f, const float *in_re, const float *in_im,
     const int n = f->n;
 #ifdef NH_HAVE_AVX
     if (fft_use_avx(n)) {
-        nh_fft_avx(f, in_re, in_im, out_re, out_im, inverse);
+        nh_fft_avx(f, in_re, in_im, out_re, out_im, inverse, 0);
         return;
     }
 #endif
@@ -294,6 +294,10 @@ void nh_conv_run(nh_conv_t *c, const float *in, float *out)
 {
     const int n = c->n, E = c->block, P = c->parts;
 
+#ifdef NH_HAVE_AVX
+    const int use_avx = n == c->fft.n && fft_use_avx(n);
+#endif
+
     /* 50% overlapped frame: hist ++ in */
     memcpy(c->tmp_in, c->hist, (size_t)E * sizeof(float));
     memcpy(c->tmp_in + E, in, (size_t)E * sizeof(float));
@@ -312,14 +316,28 @@ void nh_conv_run(nh_conv_t *c, const float *in, float *out)
         const float *pfi = c->xi + (size_t)idx * n;
         const float *phr = c->hr + (size_t)p * n;
         const float *phi = c->hi + (size_t)p * n;
+#ifdef NH_HAVE_AVX
+        if (use_avx) {
+            cmac_avx(c->ar, c->ai, pfr, pfi, phr, phi, n);
+            continue;
+        }
+#endif
         for (int k = 0; k < n; k++) {
             c->ar[k] += pfr[k] * phr[k] - pfi[k] * phi[k];
             c->ai[k] += pfr[k] * phi[k] + pfi[k] * phr[k];
         }
     }
 
-    nh_fft_run(&c->fft, c->ar, c->ai, c->ytd, NULL, 1);
-    memcpy(out, c->ytd + E, (size_t)E * sizeof(float));
+#ifdef NH_HAVE_AVX
+    if (use_avx) {
+        /* Only the real tail of the inverse transform survives overlap-save. */
+        nh_fft_avx(&c->fft, c->ar, c->ai, out, NULL, 1, 1);
+    } else
+#endif
+    {
+        nh_fft_run(&c->fft, c->ar, c->ai, c->ytd, NULL, 1);
+        memcpy(out, c->ytd + E, (size_t)E * sizeof(float));
+    }
 
     c->pos++;
     if (c->pos >= P) c->pos = 0;
