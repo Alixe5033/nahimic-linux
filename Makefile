@@ -50,7 +50,18 @@ profiles:
 	  --presets "$(PRESETS)" \
 	  --out src/profiles.h
 
-check: all
+check-dsp-vectors:
+	@set -eu; \
+	tmp=$$(mktemp -d); \
+	trap 'rm -rf -- "$$tmp"' EXIT; \
+	$(CC) $(CFLAGS) $(LDFLAGS) -DNH_NO_SIMD tests/dsp_vectors.c src/dsp.c -o "$$tmp/scalar" $(LDLIBS); \
+	$(CC) $(CFLAGS) $(LDFLAGS) tests/dsp_vectors.c src/dsp.c -o "$$tmp/default" $(LDLIBS); \
+	"$$tmp/scalar" > "$$tmp/scalar.pcm"; \
+	"$$tmp/default" > "$$tmp/default.pcm"; \
+	cmp "$$tmp/scalar.pcm" "$$tmp/default.pcm"; \
+	echo "PASS: FFT and convolution match the scalar backend bit for bit"
+
+check: all check-dsp-vectors
 	./tests/run.sh
 
 install: all
@@ -59,4 +70,4 @@ install: all
 clean:
 	rm -f nahimic_ladspa.so nahimic_capture.so nahimic-tui offline-test ctl-dump dsp-test
 
-.PHONY: all clean profiles hrir check install
+.PHONY: all clean profiles hrir check check-dsp-vectors install
