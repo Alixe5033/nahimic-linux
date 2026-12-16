@@ -126,6 +126,12 @@ nh_bq_coef_t nh_bq_design(int type, double freq, double q_or_bw, double gain_db,
 
 /* ------------------------------------------------------------------- fft */
 
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__)) \
+    && !defined(NH_NO_SIMD) && !defined(__FAST_MATH__)
+#define NH_HAVE_AVX 1
+#include "dsp_avx.h"
+#endif
+
 static int next_pow2(int n)
 {
     int p = 1;
@@ -142,10 +148,14 @@ int nh_fft_init(nh_fft_t *f, int n)
     f->log2n = 0;
     while ((1 << f->log2n) < n) f->log2n++;
 
+    int twiddles = n / 2;
+#ifdef NH_HAVE_AVX
+    if (fft_use_avx(n)) twiddles = n;
+#endif
     f->re = calloc((size_t)n, sizeof(float));
     f->im = calloc((size_t)n, sizeof(float));
-    f->cos_t = calloc((size_t)(n / 2), sizeof(float));
-    f->sin_t = calloc((size_t)(n / 2), sizeof(float));
+    f->cos_t = calloc((size_t)twiddles, sizeof(float));
+    f->sin_t = calloc((size_t)twiddles, sizeof(float));
     f->rev = calloc((size_t)n, sizeof(int));
     if (!f->re || !f->im || !f->cos_t || !f->sin_t || !f->rev) return -1;
 
@@ -153,6 +163,17 @@ int nh_fft_init(nh_fft_t *f, int n)
         double a = 2.0 * M_PI * i / n;
         f->cos_t[i] = (float)cos(a);
         f->sin_t[i] = (float)sin(a);
+    }
+    /* Pack the strided stages after the original table. A stage with h
+     * butterflies starts at n - 2*h, including the final one at offset 0. */
+    if (twiddles == n) {
+        for (int h = 8; h < n / 2; h *= 2) {
+            int step = n / (2 * h);
+            for (int j = 0; j < h; ++j) {
+                f->cos_t[n - 2 * h + j] = f->cos_t[j * step];
+                f->sin_t[n - 2 * h + j] = f->sin_t[j * step];
+            }
+        }
     }
     for (int i = 0; i < n; i++) {
         unsigned r = 0, x = (unsigned)i;
@@ -172,6 +193,12 @@ void nh_fft_run(nh_fft_t *f, const float *in_re, const float *in_im,
                 float *out_re, float *out_im, int inverse)
 {
     const int n = f->n;
+#ifdef NH_HAVE_AVX
+    if (fft_use_avx(n)) {
+        nh_fft_avx(f, in_re, in_im, out_re, out_im, inverse);
+        return;
+    }
+#endif
     for (int i = 0; i < n; i++) {
         f->re[i] = in_re[f->rev[i]];
         f->im[i] = in_im ? in_im[f->rev[i]] : 0.f;

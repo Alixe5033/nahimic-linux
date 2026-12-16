@@ -59,7 +59,7 @@ static inline void nh_bq_scale(nh_bq_coef_t *c, float g)
 typedef struct {
     int n, log2n;
     float *re, *im;      /* scratch, size n */
-    float *cos_t, *sin_t; /* twiddles, size n/2 */
+    float *cos_t, *sin_t; /* n/2 twiddles, plus packed stages for SIMD */
     int *rev;            /* bit reversal table, size n */
 } nh_fft_t;
 
