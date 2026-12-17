@@ -31,6 +31,16 @@ nahimic-tui: tui/nahimic-tui.c src/ini.c src/ini.h src/ctl.h
 #   PROFILES / PRESETS / DEVICE  for the tuning data, HRTF_DIR for the HRTF sets.
 HRTF_DIR ?= vendor/Assets/HRTF
 
+nahimic_ladspa.so: src/speaker.h
+check: check-speaker
+.PHONY: check-speaker
+check-speaker:
+	@set -eu; \
+	tmp=$$(mktemp -d); \
+	trap 'rm -rf -- "$$tmp"' EXIT; \
+	$(CC) $(CFLAGS) $(LDFLAGS) -UNDEBUG tests/speaker_test.c src/dsp.c -o "$$tmp/test" $(LDLIBS); \
+	"$$tmp/test" "$$tmp/synthetic.nhm"
+
 hrir:
 	@test -d "$(HRTF_DIR)" || { \
 	  echo "HRTF_DIR is not set: point it at the Assets/HRTF folder of the Nahimic app package"; \
