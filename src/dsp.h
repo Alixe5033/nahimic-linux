@@ -82,6 +82,12 @@ typedef struct {
     float *hist;        /* last input block, E */
     int pos;
     float *tmp_in, *tmp_out;
+    /* Optional AVX-512 path: coefficients ordered by 16-bin tile then
+     * partition, allocated once at init only when the size limits fit and
+     * all coefficient spectra are bit-exact symmetric; the original
+     * spectra above stay intact and the full input ring is still stored. */
+    float *hr512, *hi512;
+    unsigned char *ring_sym; /* per ring slot exact symmetry flags */
 } nh_conv_t;
 
 int nh_conv_init(nh_conv_t *c, const float *taps, int ntaps, int block);

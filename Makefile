@@ -12,7 +12,7 @@ endif
 
 DSP_SRC = src/dsp.c src/ini.c src/device.c
 PLUGIN_SRC = src/nahimic_ladspa.c
-HEADERS = src/dsp.h src/dsp_avx.h src/ctl.h src/ini.h src/device.h src/profiles.h src/ladspa.h
+HEADERS = src/dsp.h src/dsp_avx.h src/dsp_avx512.h src/ctl.h src/ini.h src/device.h src/profiles.h src/ladspa.h
 
 all: nahimic_ladspa.so nahimic_capture.so nahimic-tui offline-test ctl-dump dsp-test
 

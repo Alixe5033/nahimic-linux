@@ -130,6 +130,7 @@ nh_bq_coef_t nh_bq_design(int type, double freq, double q_or_bw, double gain_db,
     && !defined(NH_NO_SIMD) && !defined(__FAST_MATH__)
 #define NH_HAVE_AVX 1
 #include "dsp_avx.h"
+#include "dsp_avx512.h"
 #endif
 
 static int next_pow2(int n)
@@ -264,6 +265,9 @@ int nh_conv_init(nh_conv_t *c, const float *taps, int ntaps, int block)
                    c->hi + (size_t)p * c->n, 0);
     }
     c->pos = 0;
+#ifdef NH_HAVE_AVX512
+    nh_avx512_prepare(c);
+#endif
     return 0;
 }
 
@@ -273,6 +277,7 @@ void nh_conv_free(nh_conv_t *c)
     free(c->hr); free(c->hi); free(c->xr); free(c->xi);
     free(c->ar); free(c->ai); free(c->ytd); free(c->hist);
     free(c->tmp_in); free(c->tmp_out);
+    free(c->hr512); free(c->hi512); free(c->ring_sym);
     memset(c, 0, sizeof(*c));
 }
 
@@ -285,6 +290,10 @@ void nh_conv_reset(nh_conv_t *c)
     memset(c->ai, 0, (size_t)c->n * sizeof(float));
     memset(c->hist, 0, (size_t)c->block * sizeof(float));
     c->pos = 0;
+    if (c->ring_sym) {
+        /* Reset history is all zero, which cannot perturb normal sums. */
+        memset(c->ring_sym, 1, (size_t)c->parts);
+    }
 }
 
 /* Standard uniform partitioned overlap-save: block of E input samples,
@@ -307,24 +316,44 @@ void nh_conv_run(nh_conv_t *c, const float *in, float *out)
     float *xi = c->xi + (size_t)c->pos * n;
     nh_fft_run(&c->fft, c->tmp_in, NULL, xr, xi, 0);
 
-    memset(c->ar, 0, (size_t)n * sizeof(float));
-    memset(c->ai, 0, (size_t)n * sizeof(float));
-    for (int p = 0; p < P; p++) {
-        int idx = c->pos - p;
-        if (idx < 0) idx += P;
-        const float *pfr = c->xr + (size_t)idx * n;
-        const float *pfi = c->xi + (size_t)idx * n;
-        const float *phr = c->hr + (size_t)p * n;
-        const float *phi = c->hi + (size_t)p * n;
-#ifdef NH_HAVE_AVX
-        if (use_avx) {
-            cmac_avx(c->ar, c->ai, pfr, pfi, phr, phi, n);
-            continue;
+    int packed = 0;
+#ifdef NH_HAVE_AVX512
+    if (c->hr512) {
+        /* Record the new spectrum before testing the mirror preconditions. */
+        nh_avx512_note(c);
+        if (nh_avx512_can_mirror(c)) {
+            const int cut = n / 32 + 1; /* first 16-bin tile past Nyquist */
+            nh_avx512_accum_tiles(c, 0, cut);
+            if (nh_avx512_output_normal(c)) {
+                nh_avx512_reflect(c->ar, c->ai, n, n / 2 - 16);
+            } else {
+                /* Keep the exact order and finish the unmirrored tiles. */
+                nh_avx512_accum_tiles(c, cut, n / 16);
+            }
+            packed = 1;
         }
+    }
 #endif
-        for (int k = 0; k < n; k++) {
-            c->ar[k] += pfr[k] * phr[k] - pfi[k] * phi[k];
-            c->ai[k] += pfr[k] * phi[k] + pfi[k] * phr[k];
+    if (!packed) {
+        memset(c->ar, 0, (size_t)n * sizeof(float));
+        memset(c->ai, 0, (size_t)n * sizeof(float));
+        for (int p = 0; p < P; p++) {
+            int idx = c->pos - p;
+            if (idx < 0) idx += P;
+            const float *pfr = c->xr + (size_t)idx * n;
+            const float *pfi = c->xi + (size_t)idx * n;
+            const float *phr = c->hr + (size_t)p * n;
+            const float *phi = c->hi + (size_t)p * n;
+#ifdef NH_HAVE_AVX
+            if (use_avx) {
+                cmac_avx(c->ar, c->ai, pfr, pfi, phr, phi, n);
+                continue;
+            }
+#endif
+            for (int k = 0; k < n; k++) {
+                c->ar[k] += pfr[k] * phr[k] - pfi[k] * phi[k];
+                c->ai[k] += pfr[k] * phi[k] + pfi[k] * phr[k];
+            }
         }
     }
 
