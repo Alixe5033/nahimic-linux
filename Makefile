@@ -62,11 +62,23 @@ check-dsp-vectors:
 	tmp=$$(mktemp -d); \
 	trap 'rm -rf -- "$$tmp"' EXIT; \
 	$(CC) $(DSP_CFLAGS) $(LDFLAGS) -DNH_NO_SIMD tests/dsp_vectors.c src/dsp.c -o "$$tmp/scalar" $(LDLIBS); \
+	$(CC) $(DSP_CFLAGS) $(LDFLAGS) -DNH_NO_AVX512 tests/dsp_vectors.c src/dsp.c -o "$$tmp/noavx512" $(LDLIBS); \
 	$(CC) $(DSP_CFLAGS) $(LDFLAGS) tests/dsp_vectors.c src/dsp.c -o "$$tmp/default" $(LDLIBS); \
 	"$$tmp/scalar" > "$$tmp/scalar.pcm"; \
+	"$$tmp/noavx512" > "$$tmp/noavx512.pcm"; \
 	"$$tmp/default" > "$$tmp/default.pcm"; \
+	cmp "$$tmp/scalar.pcm" "$$tmp/noavx512.pcm"; \
 	cmp "$$tmp/scalar.pcm" "$$tmp/default.pcm"; \
-	echo "PASS: FFT and convolution match the scalar backend bit for bit"
+	echo "PASS: FFT and convolution match the scalar backend bit for bit"; \
+	$(CC) $(DSP_CFLAGS) -frounding-math $(LDFLAGS) -DNH_ONLY_ROUNDING -DNH_NO_SIMD tests/dsp_vectors.c src/dsp.c -o "$$tmp/scalar_round" $(LDLIBS); \
+	$(CC) $(DSP_CFLAGS) -frounding-math $(LDFLAGS) -DNH_ONLY_ROUNDING -DNH_NO_AVX512 tests/dsp_vectors.c src/dsp.c -o "$$tmp/noavx512_round" $(LDLIBS); \
+	$(CC) $(DSP_CFLAGS) -frounding-math $(LDFLAGS) -DNH_ONLY_ROUNDING tests/dsp_vectors.c src/dsp.c -o "$$tmp/default_round" $(LDLIBS); \
+	"$$tmp/scalar_round" > "$$tmp/scalar_round.pcm"; \
+	"$$tmp/noavx512_round" > "$$tmp/noavx512_round.pcm"; \
+	"$$tmp/default_round" > "$$tmp/default_round.pcm"; \
+	cmp "$$tmp/scalar_round.pcm" "$$tmp/noavx512_round.pcm"; \
+	cmp "$$tmp/scalar_round.pcm" "$$tmp/default_round.pcm"; \
+	echo "PASS: non-default rounding matches the scalar backend bit for bit"
 
 check: all check-dsp-vectors
 	./tests/run.sh
